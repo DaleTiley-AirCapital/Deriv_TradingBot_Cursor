@@ -76,9 +76,7 @@ export function brokerMark(position: Row) {
   check(bid >= 0 && cost > 0, "Invalid resale quote");
   return { bid, cost, pnl: bid - cost };
 }
-export function settlement(ticket: Ticket, position: Row, statement: Row[]) {
-  const ids = validatePosition(ticket, position);
-  check(String(position.is_sold) === "1" && ["sold","won","lost"].includes(String(position.status)), "Settlement not final");
+export function matchPurchase(ticket: Ticket, statement: Row[]) {
   const entries = new Map<string, { action: string; amount: number; time: number }>();
   for (const item of statement) {
     if (String(item.contract_id) !== ticket.contract) continue;
@@ -89,9 +87,27 @@ export function settlement(ticket: Ticket, position: Row, statement: Row[]) {
       "Conflicting transaction replay");
     entries.set(tx, entry);
   }
-  const sellId = id(ids.sell);
-  const purchase = entries.get(ticket.buyId), sale = entries.get(sellId);
+  const purchase = entries.get(ticket.buyId);
   check(purchase?.action === "buy" && purchase.amount === -ticket.cost, "Unmatched purchase");
+  return { entries, purchase };
+}
+export function verifyOpenCash(ticket: Ticket, statement: Row[]) {
+  const { entries, purchase } = matchPurchase(ticket, statement);
+  let fees = 0;
+  for (const [key, entry] of entries) {
+    if (key === ticket.buyId) continue;
+    check(["fee", "commission"].includes(entry.action) && entry.amount <= 0, "Unresolved movement on open position");
+    fees -= entry.amount;
+  }
+  check(Number.isSafeInteger(fees), "Invalid charges");
+  return { purchase, fees };
+}
+export function settlement(ticket: Ticket, position: Row, statement: Row[]) {
+  const ids = validatePosition(ticket, position);
+  check(String(position.is_sold) === "1" && ["sold","won","lost"].includes(String(position.status)), "Settlement not final");
+  const { entries, purchase } = matchPurchase(ticket, statement);
+  const sellId = id(ids.sell);
+  const sale = entries.get(sellId);
   check(sale?.action === "sell" && sale.amount >= 0 && sale.amount === cents(position.sell_price) &&
         sale.time >= purchase.time, "Unmatched sale");
   // Embedded commissions are already in the cash movements. Unclassified adjustments

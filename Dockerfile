@@ -39,6 +39,8 @@ RUN pnpm --filter @workspace/deriv-quant run build
 
 # ── Stage 2: Build the API server bundle ──────────────────────────────────────
 FROM node:24-slim AS api-build
+# A disposable loopback-only cluster for the ledger replay. No database software enters the runtime image.
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql && rm -rf /var/lib/apt/lists/*
 ARG SKIP_FROZEN_LOCK
 ARG PNPM_VERSION
 RUN npm install -g pnpm@${PNPM_VERSION}
@@ -64,6 +66,7 @@ RUN if [ "$SKIP_FROZEN_LOCK" = "1" ]; then \
       }; \
     fi
 RUN pnpm --filter @workspace/api-server exec tsx --test test/optionAccounting.test.ts
+RUN bash artifacts/api-server/test/replay.sh
 RUN pnpm run typecheck:libs && pnpm --filter @workspace/api-server run typecheck
 RUN pnpm --filter @workspace/api-server run build
 

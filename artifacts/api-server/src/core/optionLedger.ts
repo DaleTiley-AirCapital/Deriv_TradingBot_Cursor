@@ -1,7 +1,7 @@
 import { pool, db, tradesTable } from "@workspace/db";
 import { sql } from "drizzle-orm";
 import { getDerivClientForMode, type DerivClient } from "../infrastructure/deriv.js";
-import { account, allowed, brokerMark, cents, check, id, settlement, validatePosition, type Row, type Ticket, type Mode } from "./optionAccounting.js";
+import { account, allowed, brokerMark, cents, check, id, settlement, verifyOpenCash, validatePosition, type Row, type Ticket, type Mode } from "./optionAccounting.js";
 
 type Entry = typeof tradesTable.$inferInsert;
 type Fill = NonNullable<Awaited<ReturnType<DerivClient["buyContract"]>>>;
@@ -30,6 +30,7 @@ async function inspect(row: Ledger, client: DerivClient, requestExit?: string) {
   if (String(p.is_sold) === "1") {
     const movements = await client.movements(row.purchase.time - 60);
     const result = settlement(t, p, movements);
+    check(result.transactions.some(x => x.transactionId === t.buyId && x.time === row.purchase.time), "Purchase time mismatch");
     if (row.sale) check(row.sale.sellId === result.sellId && row.sale.proceeds === result.sold, "Sale receipt mismatch");
     const exit = positive(p.exit_spot ?? p.exit_tick);
     const entry = positive(p.entry_spot ?? p.entry_tick);
@@ -51,9 +52,11 @@ async function inspect(row: Ledger, client: DerivClient, requestExit?: string) {
     return "settled";
   }
   check(String(p.is_sold) === "0" && p.status === "open", "Unknown broker state");
+  const cash = verifyOpenCash(t, await client.movements(row.purchase.time - 60));
+  check(cash.purchase.time === row.purchase.time, "Broker purchase time mismatch");
   const mark = String(p.is_valid_to_sell) === "1" ? brokerMark(p) : null;
   await pool.query("UPDATE trades SET pnl=$1, current_price=$2, entry_price=coalesce($3,entry_price) WHERE id=$4 AND mode=$5 AND status='open' AND broker_trade_id=$6",
-    [mark ? mark.pnl / 100 : null, positive(p.current_spot), positive(p.entry_spot ?? p.entry_tick), row.trade_id, row.mode, t.contract]);
+    [mark ? (mark.pnl - cash.fees) / 100 : null, positive(p.current_spot), positive(p.entry_spot ?? p.entry_tick), row.trade_id, row.mode, t.contract]);
   if (!requestExit || !mark || row.status !== "open") return row.status;
   check(allowed(row.mode), "Broker orders disabled");
   // Persist intent before the network call. A second process cannot also submit a sell.

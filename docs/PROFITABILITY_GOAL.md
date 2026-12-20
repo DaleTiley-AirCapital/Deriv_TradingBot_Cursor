@@ -7,6 +7,13 @@ Find at least one reproducible synthetic index strategy that earns positive aver
 
 ## 1. Make the ledger reliable
 
+**In progress · 20 December 2026.** The API and worker builds now require the [option accounting tests](../artifacts/api-server/test/optionAccounting.test.ts) and [PostgreSQL replay](../artifacts/api-server/test/ledgerReplay.test.ts). The replay uses simulated responses, one disposable database and a synthetic USD account. A $100 cost, $80 sale and $0.35 fee must reduce capital by exactly $20.35, even on duplicate delivery. It cannot establish a trading edge.
+
+- [x] Record intent before sending a broker request. Require confirmed contract ownership and statement cash flows for settlement. Keep uncertain fills pending for manual review.
+- [x] Keep real orders disabled and require an explicit independent opt-in for demo orders. A kill switch halts entries while reconciliation continues.
+- [ ] Verify the actual catalogue, resale conditions, expiry and cash-flow fields using permissioned demo evidence for each symbol. The current adapter considers five-day USD CALL and PUT options only. Any missing or unsupported combination stays blocked. No CFD or multiplier fills qualify.
+- [ ] Rehearse a full process restart with broker evidence. Review pending requests and compare every trade ID, fee and closing balance to a complete statement before considering any demo activation. Unidentified purchases require manual reconciliation.
+
 - [ ] Select a supported contract per symbol from the broker catalogue. Verify its quote, units, restrictions, expiry, early sale and payout before evaluating signals. Separate option, multiplier and CFD accounting.
 - [ ] Record quote, broker contract ID, actual cost, sale proceeds or settlement, all charges, time and account mode. Reconcile against broker statements on every restart and after disconnects. Block new orders while discrepancies exist.
 - [ ] Add regression tests for a refused sale, missing response, duplicate callback, late fill, expiry and reconnect. A rejected sale must leave the position unresolved. A purchase at 100 and confirmed sale at 80 must realise −20 before any extra fees, regardless of index direction.
@@ -31,4 +38,4 @@ Find at least one reproducible synthetic index strategy that earns positive aver
 - [ ] Compare predicted and observed costs, timing, missed fills, expectancy and risk. Require the same profitability and drawdown thresholds on forward data. Any change to entry, sizing or exit logic starts a new validation period.
 - [ ] Publish a pass, fail or inconclusive decision with data dates, code revision, parameter file, number of trials, independent trade count and net equity curve. A failed holdout becomes research data and must never serve as an untouched test again.
 
-**Next milestone** — broker accounting regression tests and a replayable sample ledger. No strategy has passed the goal yet.
+**Next milestone** — verify broker accounting against redacted demo statements and contract reports. No strategy has passed the goal yet.
