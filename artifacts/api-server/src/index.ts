@@ -275,12 +275,13 @@ async function initDb(): Promise<void> {
     ALTER TABLE signal_log ADD COLUMN IF NOT EXISTS runtime_evidence DOUBLE PRECISION;
     ALTER TABLE signal_log ADD COLUMN IF NOT EXISTS admission_reason TEXT;
     ALTER TABLE signal_log ADD COLUMN IF NOT EXISTS runtime_evidence_dimensions JSONB;
-    UPDATE signal_log
+    -- Fresh installations have no legacy score fields. Read old values only where present.
+    UPDATE signal_log AS old_signal
     SET
-      runtime_evidence = COALESCE(runtime_evidence, composite_score, score),
-      legacy_diagnostic_score = COALESCE(legacy_diagnostic_score, score),
-      admission_reason = COALESCE(admission_reason, rejection_reason),
-      runtime_evidence_dimensions = COALESCE(runtime_evidence_dimensions, scoring_dimensions)
+      runtime_evidence = COALESCE(runtime_evidence, (to_jsonb(old_signal)->>'composite_score')::double precision, (to_jsonb(old_signal)->>'score')::double precision),
+      legacy_diagnostic_score = COALESCE(legacy_diagnostic_score, (to_jsonb(old_signal)->>'score')::double precision),
+      admission_reason = COALESCE(admission_reason, to_jsonb(old_signal)->>'rejection_reason'),
+      runtime_evidence_dimensions = COALESCE(runtime_evidence_dimensions, NULLIF(to_jsonb(old_signal)->'scoring_dimensions', 'null'::jsonb))
     WHERE runtime_evidence IS NULL
        OR legacy_diagnostic_score IS NULL
        OR admission_reason IS NULL
@@ -717,8 +718,8 @@ async function initDb(): Promise<void> {
   const setupCheckRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "initial_setup_complete")).limit(1);
   const alreadySetUp = setupCheckRow.length > 0 && setupCheckRow[0].value === "true";
 
-  if (alreadySetUp) {
-    console.log("[DB] Setup already complete — preserving existing data.");
+  if (alreadySetUp || process.env["DERIV_RESEARCH_ONLY"] === "true") {
+    console.log("[DB] Existing setup or research mode — preserving existing data.");
   } else {
     console.log("[DB] Initial setup not yet complete — clearing derived data only (preserving candles & API keys)...");
     await db.execute(sql`TRUNCATE TABLE backtest_trades CASCADE`);
