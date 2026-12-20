@@ -820,7 +820,7 @@ async function weeklyAnalysisCycle(): Promise<void> {
     const stateMap: Record<string, string> = {};
     for (const s of states) stateMap[s.key] = s.value;
 
-    if (stateMap["initial_setup_complete"] !== "true") return;
+    if (stateMap["kill_switch"] === "true" || stateMap["initial_setup_complete"] !== "true") return;
 
     const now = new Date();
     if (now.getDay() !== 0) return;

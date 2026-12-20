@@ -53,12 +53,8 @@ async function initDb(): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_candles_symbol_tf_ts ON candles (symbol, timeframe, open_ts DESC);
 
-    DELETE FROM candles a USING candles b
-      WHERE a.id > b.id
-        AND a.symbol    = b.symbol
-        AND a.timeframe = b.timeframe
-        AND a.open_ts   = b.open_ts;
-
+    -- Never silently delete historical candles during startup. The unique index
+    -- rejects unresolved duplicates so they can be inspected before a cutover.
     CREATE UNIQUE INDEX IF NOT EXISTS idx_candles_symbol_tf_ts_unique ON candles (symbol, timeframe, open_ts);
 
     CREATE TABLE IF NOT EXISTS spike_events (
@@ -791,19 +787,8 @@ async function initDb(): Promise<void> {
     WHERE NOT EXISTS (SELECT 1 FROM platform_state ps WHERE ps.key = defaults.key);
   `);
 
-  await db.execute(sql`
-    INSERT INTO platform_state (key, value) VALUES ('min_composite_score', '80') ON CONFLICT (key) DO UPDATE SET value = '80';
-    INSERT INTO platform_state (key, value) VALUES ('paper_min_composite_score', '60') ON CONFLICT (key) DO UPDATE SET value = '60';
-    INSERT INTO platform_state (key, value) VALUES ('demo_min_composite_score',  '65') ON CONFLICT (key) DO UPDATE SET value = '65';
-    INSERT INTO platform_state (key, value) VALUES ('real_min_composite_score',  '70') ON CONFLICT (key) DO UPDATE SET value = '70';
-    INSERT INTO platform_state (key, value) VALUES ('use_calibrated_runtime_profiles', 'false') ON CONFLICT (key) DO NOTHING;
-    INSERT INTO platform_state (key, value) VALUES ('signal_visibility_threshold', '50') ON CONFLICT (key) DO UPDATE SET value = LEAST(platform_state.value::numeric, 50)::text;
-    UPDATE platform_state SET value = '600' WHERE key = 'paper_capital' AND value = '10000';
-    UPDATE platform_state SET value = '60' WHERE key = 'ai_suggest_paper_min_composite_score' AND CAST(value AS INTEGER) < 60;
-    UPDATE platform_state SET value = '65' WHERE key = 'ai_suggest_demo_min_composite_score' AND CAST(value AS INTEGER) < 65;
-    UPDATE platform_state SET value = '70' WHERE key = 'ai_suggest_real_min_composite_score' AND CAST(value AS INTEGER) < 70;
-  `);
-
+  // Defaults are inserted only for absent keys. Restarts must preserve saved
+  // capital, allocation thresholds and calibrated settings.
   console.log("[DB] Schema ready.");
 }
 
