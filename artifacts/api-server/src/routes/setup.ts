@@ -50,7 +50,7 @@ router.post("/setup/preflight", async (_req, res): Promise<void> => {
 
     async function testDerivToken(token: string | null, label: string): Promise<{ ok: boolean; error?: string }> {
       if (!token) return { ok: false, error: `${label} token not configured.` };
-      const DERIV_WS_URL = "wss://ws.binaryws.com/websockets/v3?app_id=1089";
+      const DERIV_WS_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089";
       const { default: WebSocket } = await import("ws");
       return new Promise<{ ok: boolean; error?: string }>((resolve) => {
         const ws = new WebSocket(DERIV_WS_URL);

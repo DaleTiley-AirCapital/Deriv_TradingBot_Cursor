@@ -6,7 +6,7 @@ import { createDecipheriv, scryptSync } from "crypto";
 import { recordTick, validateActiveSymbols, isSymbolValid, markSymbolError, markSymbolSubscribed, startWatchdog, getAllSymbolStatuses, getApiSymbol, isSymbolStreamingDisabled } from "./symbolValidator.js";
 import { enrichTimeframes } from "../core/candleEnrichment.js";
 
-const DERIV_WS_URL = "wss://ws.binaryws.com/websockets/v3?app_id=1089";
+const DERIV_WS_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089";
 
 export const V1_DEFAULT_SYMBOLS = [
   "BOOM1000", "CRASH1000", "BOOM900", "CRASH900",
