@@ -1,3 +1,5 @@
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -38,7 +40,7 @@ test("PostgreSQL replay with a synthetic broker and no network orders", async t 
     if (r.portfolio) return {portfolio:{contracts:extra?[{contract_id:73}]:buys===1&&!sold?[{contract_id:27}]:[]}};
     if (r.balance) return {balance:{balance:20000,currency:"USD"}};
     if (r.contracts_for) return {contracts_for:{available:[{contract_type:"CALL",min_contract_duration:"1m",max_contract_duration:"7d"}]}};
-    if (r.proposal) return {proposal:{id:"q",ask_price:100,payout:190,spot:100,spot_time:now,date_expiry:now+432000}};
+    if (r.proposal) return {proposal:{id:"q",ask_price:100,payout:190,spot:100,spot_time:now,date_expiry:(Math.floor(now/86400)+6)*86400-1}};
     if (r.buy) {
       buys++;
       if (buys>1) throw new Error("missing acknowledgement");
@@ -103,8 +105,12 @@ test("PostgreSQL replay with a synthetic broker and no network orders", async t 
     assert.equal((await record()).ledger,"sell_pending");
     await sql("UPDATE platform_state SET key='demo_capital' WHERE key='held'");
   });
-  await t.test("concurrent callbacks book exactly one net loss even while stopped",async()=>{
+  await t.test("two process restarts and concurrent callbacks book one net loss while stopped",async()=>{
     await sql("UPDATE platform_state SET value='true' WHERE key='kill_switch'");
+    const child = () => promisify(execFile)(process.execPath,
+      ["--import","tsx","test/recoverPending.ts",JSON.stringify([purchase,sale,sale,fee,fee])],{timeout:20000});
+    // Two fresh processes start with no memory of the sell request and the same pending row.
+    await Promise.all([child(),child()]);
     await Promise.all([reconcileMode("demo"),reconcileMode("demo")]);
     await reconcileOutstanding();
     assert.deepEqual(await record(),{trade:"closed",ledger:"settled",pnl:-20.35});

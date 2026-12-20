@@ -41,21 +41,21 @@ interface ActiveSymbol {
 }
 
 const SYMBOL_ALIASES: Record<string, string[]> = {
-  "BOOM1000":  ["BOOM1000", "1HZ1000V", "BOOM1000_"],
-  "CRASH1000": ["CRASH1000", "1HZ1000V", "CRASH1000_"],
-  "BOOM900":   ["BOOM900", "BOOM900N", "1HZ900V"],
-  "CRASH900":  ["CRASH900", "CRASH900N", "1HZ900V"],
-  "BOOM600":   ["BOOM600", "BOOM600N", "1HZ600V"],
-  "CRASH600":  ["CRASH600", "CRASH600N", "1HZ600V"],
-  "BOOM500":   ["BOOM500", "1HZ500V", "BOOM500_"],
-  "CRASH500":  ["CRASH500", "1HZ500V", "CRASH500_"],
-  "BOOM300":   ["BOOM300", "BOOM300N", "1HZ300V"],
-  "CRASH300":  ["CRASH300", "CRASH300N", "1HZ300V"],
-  "R_75":      ["R_75", "1HZ75V"],
-  "R_100":     ["R_100", "1HZ100V"],
-  "R_10":      ["R_10", "1HZ10V"],
-  "R_25":      ["R_25", "1HZ25V"],
-  "R_50":      ["R_50", "1HZ50V"],
+  "BOOM1000":  ["BOOM1000", "BOOM1000_"],
+  "CRASH1000": ["CRASH1000", "CRASH1000_"],
+  "BOOM900":   ["BOOM900", "BOOM900N"],
+  "CRASH900":  ["CRASH900", "CRASH900N"],
+  "BOOM600":   ["BOOM600", "BOOM600N"],
+  "CRASH600":  ["CRASH600", "CRASH600N"],
+  "BOOM500":   ["BOOM500", "BOOM500_"],
+  "CRASH500":  ["CRASH500", "CRASH500_"],
+  "BOOM300":   ["BOOM300", "BOOM300N"],
+  "CRASH300":  ["CRASH300", "CRASH300N"],
+  "R_75":      ["R_75"],
+  "R_100":     ["R_100"],
+  "R_10":      ["R_10"],
+  "R_25":      ["R_25"],
+  "R_50":      ["R_50"],
   "RDBULL":    ["RDBULL"],
   "RDBEAR":    ["RDBEAR"],
   "JD10":      ["JD10"],
@@ -259,22 +259,8 @@ export async function validateActiveSymbols(
       }
 
       if (!found) {
-        const fuzzyMatches = activeSymbols.filter(s =>
-          s.display_name.toLowerCase().includes(configured.toLowerCase().replace(/_/g, " ")) ||
-          s.symbol.toLowerCase().includes(configured.toLowerCase()),
-        );
-        if (fuzzyMatches.length > 0) {
-          const best = fuzzyMatches[0];
-          newMap.set(configured, {
-            apiSymbol: best.symbol,
-            displayName: best.display_name,
-            marketType: best.market_display_name,
-          });
-          console.log(`[SymbolValidator] ~ ${configured} → ${best.symbol} (fuzzy: ${best.display_name})`);
-        } else {
-          console.warn(`[SymbolValidator] ✗ ${configured} — NOT FOUND in active symbols.`);
-          markSymbolError(configured, "Not found in Deriv active symbols");
-        }
+        console.warn(`[SymbolValidator] No exact symbol or approved alias for ${configured}`);
+        markSymbolError(configured, "No exact Deriv symbol or approved alias");
       }
     }
 

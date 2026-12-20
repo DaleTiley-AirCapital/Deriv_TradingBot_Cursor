@@ -54,7 +54,9 @@ export function validateQuote(q: Row, amount: number, now: number) {
     && cents(q.payout) > cents(q.ask_price) && Number.isFinite(Number(q.spot)) && Number(q.spot)>0, "Invalid option quote");
   const age = now - epoch(q.spot_time);
   check(age >= -2 && age <= 15, "Stale quote");
-  check(epoch(q.date_expiry) > now && Math.abs(Number(q.date_expiry)-now-432000) <= 120, "Unexpected expiry");
+  // Deriv's five-day synthetic options expire at the end of UTC day +5.
+  const dayEnd = (Math.floor(epoch(q.spot_time) / 86400) + 6) * 86400 - 1;
+  check(epoch(q.date_expiry) === dayEnd && dayEnd > now, "Unexpected expiry");
   return { id: q.id, ask: cents(q.ask_price), payout: cents(q.payout), spot: Number(q.spot),
     timestamp: epoch(q.spot_time), expiry: epoch(q.date_expiry) };
 }

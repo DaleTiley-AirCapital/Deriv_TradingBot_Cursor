@@ -67,9 +67,18 @@ test("catalogue required and no unsupported option limit orders",()=>{
 });
 test("reject expired quotes, premium changes and invalid terms",()=>{
   const now=1800000000;
-  const q={id:"q",ask_price:"100.00",spot:170,spot_time:now,payout:190,date_expiry:now+432000};
+  const q={id:"q",ask_price:"100.00",spot:170,spot_time:now,payout:190,date_expiry:(Math.floor(now/86400)+6)*86400-1};
   assert.equal(validateQuote(q,100,now).ask,10000);
   assert.throws(()=>validateQuote(q,100,now+20));
   assert.throws(()=>validateQuote(q,90,now));
   assert.throws(()=>validateQuote({...q,date_expiry:now+300},100,now));
+});
+
+test("five-day public quote uses UTC calendar expiry, including across midnight",()=>{
+  const spot_time=1797763670;
+  const q={id:"fixture",ask_price:3,payout:5.98,spot:100,spot_time,date_expiry:1798243199};
+  assert.equal(validateQuote(q,3,spot_time+1).expiry,1798243199);
+  assert.throws(()=>validateQuote({...q,date_expiry:q.date_expiry-86400},3,spot_time));
+  assert.throws(()=>validateQuote({...q,date_expiry:q.date_expiry+86400},3,spot_time));
+  assert.equal(validateQuote({...q,spot_time:1797811199},3,1797811200).expiry,q.date_expiry);
 });

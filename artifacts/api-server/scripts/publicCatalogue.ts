@@ -6,7 +6,7 @@ const abort = setTimeout(()=>{ console.log("[catalogue] request deadline"); ws.t
 let seq=0;
 const report = (s:string, data:object)=>console.log("[catalogue]",s,JSON.stringify(data));
 function query(payload:Record<string,unknown>):Promise<any> {
-  if (!payload.contracts_for && payload.proposal!==1) throw new Error("Unexpected request");
+  if (!payload.active_symbols && !payload.contracts_for && payload.proposal!==1) throw new Error("Unexpected request");
   const req_id=++seq;
   return new Promise((resolve,reject)=>{
     const done=()=>{ clearTimeout(timer); ws.off("message", onMessage); };
@@ -25,12 +25,14 @@ function query(payload:Record<string,unknown>):Promise<any> {
 ws.on("error", e=>report("connection",{message:e.message.slice(0,100)}));
 try {
   await new Promise<void>((resolve,reject)=>{ws.once("open",resolve);ws.once("error",reject);});
-  for (const underlying_symbol of ["CRASH300","R_75","BOOM300","R_100"]) {
+  const active=(await query({active_symbols:"brief"})).active_symbols;
+  report("universe",{matches:active.map((r:any)=>[r.underlying_symbol??r.symbol,r.underlying_symbol_name??r.display_name]).filter(([s]:string[])=>/^(CRASH300|BOOM300|R_75$|R_100$)/.test(s))});
+  for (const underlying_symbol of ["CRASH300N","R_75","BOOM300N","R_100"]) {
     if(ws.readyState!==WebSocket.OPEN) break;
     try {
       const rows=(await query({contracts_for:underlying_symbol})).contracts_for.available;
       const options=rows.filter((r:any)=>["CALL","PUT"].includes(r.contract_type));
-      report(underlying_symbol,{total:rows.length,terms:options.map((r:any)=>[r.contract_type,r.min_contract_duration,r.max_contract_duration,r.barriers,r.start_type]).slice(0,14)});
+      report(underlying_symbol,{total:rows.length,types:[...new Set(rows.map((r:any)=>r.contract_type))],terms:options.map((r:any)=>[r.contract_type,r.min_contract_duration,r.max_contract_duration,r.barriers,r.start_type]).slice(0,14)});
       for (const type of ["CALL","PUT"] as const) {
         try {
           const {symbol,...request}=proposalRequest(options,underlying_symbol,type,3);
