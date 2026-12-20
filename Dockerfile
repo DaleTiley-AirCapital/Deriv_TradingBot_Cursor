@@ -69,6 +69,7 @@ RUN pnpm --filter @workspace/api-server exec tsx --test test/optionAccounting.te
 RUN bash artifacts/api-server/test/replay.sh
 RUN pnpm run typecheck:libs && pnpm --filter @workspace/api-server run typecheck
 RUN pnpm --filter @workspace/api-server run build
+RUN pnpm --filter @workspace/api-server exec tsx scripts/publicCatalogue.ts
 
 # ── Stage 3: Lean runtime (no pnpm, no node_modules) ─────────────────────────
 FROM node:24-slim AS app
