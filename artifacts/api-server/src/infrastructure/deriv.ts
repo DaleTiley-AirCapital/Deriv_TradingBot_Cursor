@@ -314,6 +314,12 @@ class DerivClient {
   }
 
   private send(payload: object): Promise<unknown> {
+    // Railway research instances can collect quotes but must never change a broker position.
+    if (process.env["DERIV_RESEARCH_ONLY"] === "true" &&
+        ["buy", "buy_contract_for_multiple_accounts", "sell", "sell_contract_for_multiple_accounts",
+         "contract_update", "cancel", "sell_expired"].some(key => Object.hasOwn(payload, key))) {
+      return Promise.reject(new Error("Broker orders disabled on this research deployment"));
+    }
     return new Promise((resolve, reject) => {
       if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
         reject(new Error("WebSocket not connected"));
