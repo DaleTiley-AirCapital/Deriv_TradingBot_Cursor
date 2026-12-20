@@ -1,14 +1,15 @@
 import express, { type Express } from "express";
 import compression from "compression";
-import cors from "cors";
+import { browserAccess } from "./browserAccess.js";
 import fs from "fs";
 import path from "path";
 import router from "./routes/index.js";
 
 const app: Express = express();
 
+app.disable('x-powered-by');
+app.use(browserAccess);
 app.use(compression());
-app.use(cors());
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
