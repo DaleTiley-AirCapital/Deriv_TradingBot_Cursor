@@ -1,5 +1,5 @@
 import { allowed } from "../core/optionAccounting.js";
-import { reconcileOutstanding } from "../core/optionLedger.js";
+import { reconcileOutstanding, preflightOptions } from "../core/optionLedger.js";
 let reconciliationTimer: ReturnType<typeof setInterval> | null = null;
 import { manageOpenPositions, openPositionV3 } from "../core/tradeEngine.js";
 import { db, platformStateTable, tradesTable } from "@workspace/db";
@@ -266,6 +266,13 @@ async function scanSingleSymbolV3(symbol: string, stateMap: Record<string, strin
     return;
   }
 
+  if (activeMode === "demo") {
+    try { await preflightOptions(symbol); }
+    catch {
+      await recordServiceScanStatus({ serviceId, symbol, status: "blocked", reason: "option_terms_or_ledger_unverified" });
+      return;
+    }
+  }
   const runtimeResolution = await resolvePromotedServiceRuntimeAdapter(serviceId, activeMode);
   const runtimeArtifact = runtimeResolution.artifact;
   if (!runtimeArtifact || runtimeResolution.blockedReason) {

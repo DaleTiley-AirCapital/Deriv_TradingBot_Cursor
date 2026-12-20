@@ -82,3 +82,11 @@ test("five-day public quote uses UTC calendar expiry, including across midnight"
   assert.throws(()=>validateQuote({...q,date_expiry:q.date_expiry+86400},3,spot_time));
   assert.equal(validateQuote({...q,spot_time:1797811199},3,1797811200).expiry,q.date_expiry);
 });
+
+test("unsupported products and similarly named indices stay outside option accounting",()=>{
+  const available=[{contract_type:"CALL",min_contract_duration:"1d",max_contract_duration:"365d"}];
+  for (const name of ["CRASH300","CRASH300N","BOOM300","BOOM300N","1HZ75V","1HZ100V"])
+    assert.throws(()=>proposalRequest(available,name,"CALL",3));
+  assert.equal(proposalRequest(available,"R_100","CALL",3).symbol,"R_100");
+  assert.throws(()=>proposalRequest([{...available[0],underlying_symbol:"R_100"}],"R_75","CALL",3));
+});

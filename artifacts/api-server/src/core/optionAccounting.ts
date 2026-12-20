@@ -31,6 +31,10 @@ export function account(auth: Row | null, mode: Mode): string {
 export function allowed(mode: string, env: NodeJS.ProcessEnv = process.env) {
   return mode === "demo" && env.DERIV_RESEARCH_ONLY === "false" && env.DERIV_DEMO_ORDERS === "true";
 }
+// Public catalogue checked 2026-12-20. New symbols require separate product validation.
+export function supportsOption(symbol: string) {
+  return symbol === "R_75" || symbol === "R_100";
+}
 function seconds(duration: unknown) {
   const d = /^(\d+)([smhd])$/.exec(String(duration));
   if (!d) return NaN;
@@ -39,7 +43,7 @@ function seconds(duration: unknown) {
 }
 export function proposalRequest(available: Row[], symbol: string, type: "CALL" | "PUT", amount: number) {
   const stake = cents(amount);
-  check(stake > 0 && symbol && ["CALL","PUT"].includes(type), "Invalid option request");
+  check(stake > 0 && supportsOption(symbol) && ["CALL","PUT"].includes(type), "Invalid option request");
   check(available.some(c => c.contract_type === type &&
     (c.underlying_symbol ?? c.underlying ?? symbol) === symbol &&
     seconds(c.min_contract_duration) <= 432000 && seconds(c.max_contract_duration) >= 432000 &&

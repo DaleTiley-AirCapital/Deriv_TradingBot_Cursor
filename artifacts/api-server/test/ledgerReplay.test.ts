@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { pool, backgroundPool } from "@workspace/db";
 import { DerivClient } from "../src/infrastructure/deriv.js";
-import { enterOption, reconcileMode, reconcileOutstanding, requestOptionExit } from "../src/core/optionLedger.js";
+import { preflightOptions, enterOption, reconcileMode, reconcileOutstanding, requestOptionExit } from "../src/core/optionLedger.js";
 
 test("PostgreSQL replay with a synthetic broker and no network orders", async t => {
   assert.equal(process.env.DATABASE_URL,"postgresql://postgres@127.0.0.1:55439/postgres");
@@ -39,8 +39,8 @@ test("PostgreSQL replay with a synthetic broker and no network orders", async t 
   t.mock.method(proto,"send",async (r:any)=>{
     if (r.portfolio) return {portfolio:{contracts:extra?[{contract_id:73}]:buys===1&&!sold?[{contract_id:27}]:[]}};
     if (r.balance) return {balance:{balance:20000,currency:"USD"}};
-    if (r.contracts_for) return {contracts_for:{available:[{contract_type:"CALL",min_contract_duration:"1m",max_contract_duration:"7d"}]}};
-    if (r.proposal) return {proposal:{id:"q",ask_price:100,payout:190,spot:100,spot_time:now,date_expiry:(Math.floor(now/86400)+6)*86400-1}};
+    if (r.contracts_for) return {contracts_for:{available:[{contract_type:"CALL",min_contract_duration:"1m",max_contract_duration:"7d"},{contract_type:"PUT",min_contract_duration:"1m",max_contract_duration:"7d"}]}};
+    if (r.proposal) return {proposal:{id:"q",ask_price:r.amount,payout:r.amount*2,spot:100,spot_time:now,date_expiry:(Math.floor(now/86400)+6)*86400-1}};
     if (r.buy) {
       buys++;
       if (buys>1) throw new Error("missing acknowledgement");
@@ -73,6 +73,11 @@ test("PostgreSQL replay with a synthetic broker and no network orders", async t 
     extra=true;
     await assert.rejects(enterOption("demo",entry));
     extra=false;
+    assert.equal(buys,0);
+  });
+  await t.test("option preflight validates both quotes without buying",async()=>{
+    await assert.rejects(preflightOptions("CRASH300"));
+    await preflightOptions("R_75");
     assert.equal(buys,0);
   });
   const trade=await enterOption("demo",entry);

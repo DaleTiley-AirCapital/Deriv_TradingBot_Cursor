@@ -11,13 +11,23 @@ Find at least one reproducible synthetic index strategy that earns positive aver
 
 - [x] Record intent before sending a broker request. Require confirmed contract ownership and statement cash flows for settlement. Keep uncertain fills pending for manual review.
 - [x] Keep real orders disabled and require an explicit independent opt-in for demo orders. A kill switch halts entries while reconciliation continues.
-- [ ] Verify the actual catalogue, resale conditions, expiry and cash-flow fields using permissioned demo evidence for each symbol. The current adapter considers five-day USD CALL and PUT options only. Any missing or unsupported combination stays blocked. No CFD or multiplier fills qualify.
-- [ ] Rehearse a full process restart with broker evidence. Review pending requests and compare every trade ID, fee and closing balance to a complete statement before considering any demo activation. Unidentified purchases require manual reconciliation.
+- [x] Verify the public catalogue, five-day expiry and quoted payouts. Restrict broker scans to the validated symbols, check both directions before evaluating demo signals, and refresh terms for the actual stake at entry.
+- [x] Replay a refused sale, a lost response, a delayed statement, duplicate callbacks, concurrent fresh processes, an ambiguous purchase, fees, expiry and rollback. A purchase at 100 and sale at 80 produces −20 before fees.
+- [x] Keep all services on private networking. Test the API access controls and entry stop. The Lab stays private.
+- [ ] Verify account-specific product eligibility, actual entry and exit fields, early resale, fee timing and expiry on redacted demo evidence. Match every pending request to a broker transaction or document its rejection. Compare opening balance plus all cash movements with closing balance. Require zero unexplained positions or cash differences across a restart. A public quote alone cannot satisfy this requirement.
 
-- [ ] Select a supported contract per symbol from the broker catalogue. Verify its quote, units, restrictions, expiry, early sale and payout before evaluating signals. Separate option, multiplier and CFD accounting.
-- [ ] Record quote, broker contract ID, actual cost, sale proceeds or settlement, all charges, time and account mode. Reconcile against broker statements on every restart and after disconnects. Block new orders while discrepancies exist.
-- [ ] Add regression tests for a refused sale, missing response, duplicate callback, late fill, expiry and reconnect. A rejected sale must leave the position unresolved. A purchase at 100 and confirmed sale at 80 must realise −20 before any extra fees, regardless of index direction.
-- [ ] Protect the API and Lab, verify stop controls, and require zero unexplained positions or ledger differences before any demo order. Keep the new Railway services private and research-only until separately reviewed.
+### Public catalogue check on 20 December 2026
+
+The [read-only check](../artifacts/api-server/scripts/publicCatalogue.ts) uses the [Deriv public API](https://developers.deriv.com/docs/data/contracts-for/). Run `pnpm --filter @workspace/api-server exec tsx scripts/publicCatalogue.ts` on demand. Quotes below were observed at 10:49 UTC for a USD 3 stake expiring on 25 December 2026 at 23:59:59 UTC. They are gross quoted payouts at that instant. Nothing was purchased.
+
+| Index | Exact public symbol | CALL | PUT | Decision |
+| --- | --- | ---: | ---: | --- |
+| Volatility 75 | R_75 | $5.98 | $5.58 | Eligible for further option testing |
+| Volatility 100 | R_100 | $6.06 | $5.51 | Eligible for further option testing |
+| Crash 300 | CRASH300N | Unavailable | Unavailable | Research only |
+| Boom 300 | BOOM300N | Unavailable | Unavailable | Research only |
+
+Crash 300 and Boom 300 returned only ACCU, MULTUP and MULTDOWN. Their execution requires separate product accounting. Do not use a different underlying or infer an executable return from spot price movements. The public endpoint and the authenticated legacy adapter use different request fields. Repeat the checks with account-specific evidence before enabling demo orders.
 
 ## 2. Build a test that can fail
 

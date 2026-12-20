@@ -1,7 +1,7 @@
 import { pool, db, tradesTable } from "@workspace/db";
 import { sql } from "drizzle-orm";
 import { getDerivClientForMode, type DerivClient } from "../infrastructure/deriv.js";
-import { account, allowed, brokerMark, cents, check, id, settlement, verifyOpenCash, validatePosition, type Row, type Ticket, type Mode } from "./optionAccounting.js";
+import { account, allowed, supportsOption, brokerMark, cents, check, id, settlement, verifyOpenCash, validatePosition, type Row, type Ticket, type Mode } from "./optionAccounting.js";
 
 type Entry = typeof tradesTable.$inferInsert;
 type Fill = NonNullable<Awaited<ReturnType<DerivClient["buyContract"]>>>;
@@ -57,7 +57,8 @@ async function inspect(row: Ledger, client: DerivClient, requestExit?: string) {
   const mark = String(p.is_valid_to_sell) === "1" ? brokerMark(p) : null;
   await pool.query("UPDATE trades SET pnl=$1, current_price=$2, entry_price=coalesce($3,entry_price) WHERE id=$4 AND mode=$5 AND status='open' AND broker_trade_id=$6",
     [mark ? (mark.pnl - cash.fees) / 100 : null, positive(p.current_spot), positive(p.entry_spot ?? p.entry_tick), row.trade_id, row.mode, t.contract]);
-  if (!requestExit || !mark || row.status !== "open") return row.status;
+  check(mark, "Early sale unavailable. Recheck on next reconciliation.");
+  if (!requestExit || row.status !== "open") return row.status;
   check(allowed(row.mode), "Broker orders disabled");
   // Persist intent before the network call. A second process cannot also submit a sell.
   const claim = await pool.query("UPDATE option_ledger SET status='sell_pending', reason=$2, updated_at=now() WHERE id=$1 AND status='open' RETURNING id", [row.id, requestExit]);
@@ -96,14 +97,29 @@ export async function reconcileMode(mode: Mode) {
   return { client, login };
 }
 
+// Only run for an explicitly enabled virtual account. Re-quote the actual stake before submitting.
+export async function preflightOptions(symbol: string) {
+  check(allowed("demo") && supportsOption(symbol), "Unsupported broker option");
+  const { client } = await reconcileMode("demo");
+  const balance = await client.getAccountBalance();
+  check(balance?.currency === "USD", "Quote currency mismatch");
+  const stake = Math.min(300, Math.floor(cents(balance.balance) / 200)) / 100;
+  check(stake > 0, "No premium within risk budget");
+  for (const side of ["CALL","PUT"] as const) {
+    const quote = await client.optionQuote(symbol, side, stake);
+    check(quote.symbol === symbol && quote.type === side, "Unexpected option series");
+  }
+}
+
 export async function enterOption(mode: Mode, entry: Entry): Promise<number | null> {
-  check(allowed(mode) && mode === "demo" && entry.mode === mode && !!entry.serviceCandidateId, "Broker entry disabled or untracked");
+  check(supportsOption(entry.symbol) && allowed(mode) && mode === "demo" && entry.mode === mode && !!entry.serviceCandidateId, "Broker entry disabled or untracked");
   const { client, login } = await reconcileMode(mode);
   const balance = await client.getAccountBalance();
   check(balance?.currency === "USD" && cents(entry.size) > 0 && cents(entry.size) * 200 <= cents(balance.balance),
     "Option premium exceeds 0.5% risk limit");
   check(entry.side === "buy" || entry.side === "sell", "Invalid direction");
   const q = await client.optionQuote(entry.symbol, entry.side === "buy" ? "CALL" : "PUT", entry.size);
+  check(q.symbol === entry.symbol, "Unexpected option symbol");
   const claim = await pool.query(`INSERT INTO option_ledger (mode, account_ref, candidate, quote, status)
     SELECT $1,$2,$3,$4,'buy_pending'
     WHERE EXISTS (SELECT 1 FROM platform_state WHERE key='kill_switch' AND value='false')
