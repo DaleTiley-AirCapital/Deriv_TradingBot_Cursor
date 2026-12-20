@@ -161,6 +161,28 @@ async function initDb(): Promise<void> {
       current_price     DOUBLE PRECISION,
       created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
     );
+    CREATE TABLE IF NOT EXISTS option_ledger (
+      id BIGSERIAL PRIMARY KEY,
+      mode TEXT NOT NULL CHECK (mode IN ('demo','real')),
+      account_ref TEXT NOT NULL,
+      candidate TEXT,
+      trade_id INTEGER UNIQUE REFERENCES trades(id) ON DELETE RESTRICT,
+      contract_id TEXT,
+      status TEXT NOT NULL CHECK (status IN ('buy_pending','rejected','open','sell_pending','settled')),
+      quote JSONB NOT NULL,
+      purchase JSONB,
+      sale JSONB,
+      settlement JSONB,
+      reason TEXT,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      UNIQUE (mode, account_ref, contract_id),
+      UNIQUE (mode, account_ref, candidate)
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS option_one_pending_buy
+      ON option_ledger(mode) WHERE status = 'buy_pending';
+    CREATE UNIQUE INDEX IF NOT EXISTS option_one_sale
+      ON option_ledger(mode, account_ref, (settlement->>'sellId')) WHERE status = 'settled';
     CREATE INDEX IF NOT EXISTS idx_trades_status ON trades (status);
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS service_id TEXT;
     ALTER TABLE trades ADD COLUMN IF NOT EXISTS service_candidate_id TEXT;
@@ -715,22 +737,8 @@ async function initDb(): Promise<void> {
   }
   console.log("[DB] Candles schema verified: source and is_interpolated present.");
 
-  const setupCheckRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "initial_setup_complete")).limit(1);
-  const alreadySetUp = setupCheckRow.length > 0 && setupCheckRow[0].value === "true";
-
-  if (alreadySetUp || process.env["DERIV_RESEARCH_ONLY"] === "true") {
-    console.log("[DB] Existing setup or research mode — preserving existing data.");
-  } else {
-    console.log("[DB] Initial setup not yet complete — clearing derived data only (preserving candles & API keys)...");
-    await db.execute(sql`TRUNCATE TABLE backtest_trades CASCADE`);
-    await db.execute(sql`TRUNCATE TABLE backtest_runs CASCADE`);
-    await db.execute(sql`TRUNCATE TABLE trades CASCADE`);
-    await db.execute(sql`TRUNCATE TABLE signal_log CASCADE`);
-    await db.execute(sql`TRUNCATE TABLE features CASCADE`);
-    await db.execute(sql`TRUNCATE TABLE model_runs CASCADE`);
-    await db.execute(sql`TRUNCATE TABLE spike_events CASCADE`);
-    await db.execute(sql`TRUNCATE TABLE ticks CASCADE`);
-  }
+  // Initialisation must never truncate historical positions or their financial records.
+  console.log("[DB] Preserving existing research and ledger records.");
 
   await db.execute(sql`
     INSERT INTO platform_state (key, value)

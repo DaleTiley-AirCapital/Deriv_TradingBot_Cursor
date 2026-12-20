@@ -1,3 +1,6 @@
+import { allowed } from "../core/optionAccounting.js";
+import { reconcileOutstanding } from "../core/optionLedger.js";
+let reconciliationTimer: ReturnType<typeof setInterval> | null = null;
 import { manageOpenPositions, openPositionV3 } from "../core/tradeEngine.js";
 import { db, platformStateTable, tradesTable } from "@workspace/db";
 import { eq, sql } from "drizzle-orm";
@@ -256,6 +259,7 @@ async function scanSingleSymbolV3(symbol: string, stateMap: Record<string, strin
   }
 
   const activeMode = gate.activeMode;
+  if ((activeMode === "demo" || activeMode === "real") && !allowed(activeMode)) return;
   if (activeMode !== "paper" && activeMode !== "demo" && activeMode !== "real") {
     console.log(`[V3Scan] ${symbol} | GATE_BLOCKED | reason=active_mode_not_executable(${activeMode})`);
     await recordServiceScanStatus({ serviceId, symbol, status: "blocked", reason: `active_mode_not_executable(${activeMode})` });
@@ -978,6 +982,9 @@ async function watchScanCycle(): Promise<void> {
 export function startScheduler(): void {
   if (schedulerHandle) return;
 
+  const recover = () => reconcileOutstanding().catch(() => console.warn("[Ledger] Reconciliation unavailable"));
+  void recover();
+  reconciliationTimer = setInterval(recover, 30000);
   if (JOB_CONFIG.signalScan.enabled) {
     console.log(`[Scheduler] Starting baseline signal scan every ${currentIntervalMs / 1000}s`);
     schedulerHandle = setInterval(scanCycle, currentIntervalMs);
@@ -1001,6 +1008,8 @@ export function startScheduler(): void {
 }
 
 export function stopScheduler(): void {
+  if (reconciliationTimer) clearInterval(reconciliationTimer);
+  reconciliationTimer = null;
   if (schedulerHandle) {
     clearInterval(schedulerHandle);
     schedulerHandle = null;

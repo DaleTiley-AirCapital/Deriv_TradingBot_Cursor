@@ -1,3 +1,4 @@
+import { allowed } from "../core/optionAccounting.js";
 import { Router, type IRouter } from "express";
 import { and, desc, eq } from "drizzle-orm";
 import {
@@ -75,6 +76,9 @@ router.post("/trade/mode/toggle", async (req, res): Promise<void> => {
     return;
   }
 
+  if (active && mode !== "paper" && !allowed(mode)) {
+    res.status(403).json({success:false, message:"Broker orders disabled on this deployment."}); return;
+  }
   if (mode === "real" && active && !confirmed) {
     res.status(400).json({
       success: false,
@@ -87,8 +91,7 @@ router.post("/trade/mode/toggle", async (req, res): Promise<void> => {
   if ((mode === "demo" || mode === "real") && active) {
     const tokenKey = mode === "demo" ? "deriv_api_token_demo" : "deriv_api_token_real";
     const tokenRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, tokenKey)).limit(1);
-    const legacyTokenRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "deriv_api_token")).limit(1);
-    if ((!tokenRow.length || !tokenRow[0].value) && (!legacyTokenRow.length || !legacyTokenRow[0].value)) {
+    if (!tokenRow.length || !tokenRow[0].value) {
       res.status(403).json({
         success: false,
         message: `${mode === "demo" ? "Demo" : "Real"} trading requires a Deriv API token. Set it in Settings -> API Keys first.`,
@@ -133,6 +136,7 @@ router.post("/trade/paper/start", async (_req, res): Promise<void> => {
 });
 
 router.post("/trade/live/start", async (req, res): Promise<void> => {
+  if (!allowed("demo")) { res.status(403).json({success:false,message:"Broker orders disabled."}); return; }
   const { confirmed } = req.body ?? {};
   if (!confirmed) {
     res.status(400).json({
@@ -144,7 +148,7 @@ router.post("/trade/live/start", async (req, res): Promise<void> => {
   }
   const tokenRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "deriv_api_token")).limit(1);
   const demoTokenRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "deriv_api_token_demo")).limit(1);
-  if ((!tokenRow.length || !tokenRow[0].value) && (!demoTokenRow.length || !demoTokenRow[0].value)) {
+  if (!demoTokenRow.length || !demoTokenRow[0].value) {
     res.status(403).json({ success: false, message: "Live trading requires a Deriv API token. Set it in Settings -> API Keys first." });
     return;
   }
@@ -185,7 +189,7 @@ router.get("/trade/positions", async (_req, res): Promise<void> => {
     const floatingPnlPct = direction === "buy"
       ? (currentPrice - r.entryPrice) / r.entryPrice
       : (r.entryPrice - currentPrice) / r.entryPrice;
-    const floatingPnl = floatingPnlPct * r.size;
+    const floatingPnl = r.mode === "paper" ? floatingPnlPct * r.size : r.pnl;
     const maxExitTs = r.maxExitTs ?? new Date(r.entryTs.getTime() + 120 * 60 * 60 * 1000);
     const hoursRemaining = Math.max(0, (maxExitTs.getTime() - now.getTime()) / (1000 * 60 * 60));
     const attribution = deriveTradeAttribution(r);
@@ -210,7 +214,8 @@ router.get("/trade/positions", async (_req, res): Promise<void> => {
       tp: r.tp,
       size: r.size,
       floatingPnl,
-      floatingPnlPct: floatingPnlPct * 100,
+      floatingPnlPct: floatingPnl != null && r.size > 0 ? floatingPnl / r.size * 100 : null,
+      valuation: r.mode === "paper" ? "spot_simulation" : floatingPnl == null ? "unavailable" : "broker_bid",
       hoursRemaining: Math.round(hoursRemaining * 10) / 10,
       maxExitTs: r.maxExitTs?.toISOString() ?? null,
       peakPrice: r.peakPrice,

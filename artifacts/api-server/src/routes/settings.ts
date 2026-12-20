@@ -1,3 +1,4 @@
+import { allowed } from "../core/optionAccounting.js";
 import { Router, type IRouter } from "express";
 import { eq } from "drizzle-orm";
 import { db, platformStateTable, candlesTable, tradesTable } from "@workspace/db";
@@ -158,6 +159,9 @@ router.post("/settings", async (req, res): Promise<void> => {
 
   for (const [key, val] of Object.entries(body)) {
     const strVal = String(val);
+    if ((key === "real_mode_active" || key === "demo_mode_active") && strVal === "true" && !allowed(key.split("_")[0])) {
+      errors.push("Broker orders disabled."); continue;
+    }
 
     if (API_KEY_KEYS.includes(key)) {
       if (strVal === "" || strVal === "clear") {

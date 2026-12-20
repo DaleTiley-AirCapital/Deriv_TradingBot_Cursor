@@ -15,7 +15,7 @@ router.get("/portfolio/status", async (_req, res): Promise<void> => {
     const totalCapital = parseFloat(stateMap["total_capital"] || "10000");
     // Select only required fields to remain compatible with partially-migrated DBs.
     const openTrades = await db.select({
-      size: tradesTable.size,
+      size: tradesTable.size, mode: tradesTable.mode,
       pnl: tradesTable.pnl,
     }).from(tradesTable).where(eq(tradesTable.status, "open"));
     const closedTrades = await db.select({
@@ -23,9 +23,9 @@ router.get("/portfolio/status", async (_req, res): Promise<void> => {
       exitTs: tradesTable.exitTs,
     }).from(tradesTable).where(eq(tradesTable.status, "closed"));
 
-    const openRisk = openTrades.reduce((sum, t) => sum + t.size * 0.015, 0);
+    const openRisk = openTrades.reduce((sum, t) => sum + t.size * (t.mode === 'paper' ? 0.015 : 1), 0);
     const realisedPnl = closedTrades.reduce((sum, t) => sum + (t.pnl || 0), 0);
-    const unrealisedPnl = openTrades.reduce((sum, t) => sum + (t.pnl || 0), 0);
+    const unrealisedPnl = openTrades.some(t=>t.mode !== "paper" && t.pnl == null) ? null : openTrades.reduce((sum, t) => sum + (t.pnl || 0), 0);
 
     const now = Date.now();
     const dayStart = now - 86400000;
@@ -52,11 +52,7 @@ router.get("/portfolio/status", async (_req, res): Promise<void> => {
     });
   } catch (err) {
     console.error("[API] /portfolio/status error:", err instanceof Error ? err.message : err);
-    res.json({
-      allocationMode: "balanced", totalCapital: 10000, availableCapital: 10000,
-      openRisk: 0, openTradeCount: 0, realisedPnl: 0, unrealisedPnl: 0,
-      dailyPnl: 0, weeklyPnl: 0, drawdownPct: 0, withdrawalThreshold: 15000, suggestWithdrawal: false,
-    });
+    res.status(503).json({ error: "Portfolio unavailable" });
   }
 });
 
@@ -108,7 +104,7 @@ router.get("/overview", async (_req, res): Promise<void> => {
 
       openPositions = openTrades.length;
       totalTrades = closedTrades.length;
-      openRisk = openTrades.reduce((sum, t) => sum + t.size * 0.015, 0);
+      openRisk = openTrades.reduce((sum, t) => sum + t.size * (t.mode === 'paper' ? 0.015 : 1), 0);
       realisedPnl = closedTrades.reduce((sum, t) => sum + (t.pnl || 0), 0);
       const wins = closedTrades.filter(t => (t.pnl || 0) > 0).length;
       winRate = closedTrades.length > 0 ? wins / closedTrades.length : 0;

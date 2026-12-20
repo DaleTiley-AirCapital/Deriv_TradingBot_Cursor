@@ -1,3 +1,4 @@
+import { account, allowed, brokerMark, cents, check, epoch, id, proposalRequest, validateQuote, type Row } from "../core/optionAccounting.js";
 import WebSocket from "ws";
 import { db, ticksTable, candlesTable, spikeEventsTable, platformStateTable } from "@workspace/db";
 import { eq, and, count, sql } from "drizzle-orm";
@@ -74,26 +75,6 @@ interface DerivCandle {
 interface DerivTickHistory {
   prices: number[];
   times: number[];
-}
-
-interface BuyContractResponse {
-  buy: {
-    contract_id: number;
-    transaction_id: number;
-    buy_price: number;
-    start_time: number;
-    longcode: string;
-  };
-  error?: { message: string; code: string };
-}
-
-interface SellContractResponse {
-  sell: {
-    transaction_id: number;
-    sold_for: number;
-    balance_after: number;
-  };
-  error?: { message: string; code: string };
 }
 
 interface AccountBalanceResponse {
@@ -257,7 +238,7 @@ class DerivClient {
       }
 
       console.log("[Deriv] Connecting to Deriv WebSocket API...");
-      this.ws = new WebSocket(DERIV_WS_URL);
+      this.ws = new WebSocket(DERIV_WS_URL, { handshakeTimeout: 12000 });
 
       this.ws.on("open", async () => {
         console.log("[Deriv] Connected. Authorizing...");
@@ -279,12 +260,15 @@ class DerivClient {
       });
 
       this.ws.on("error", (err) => {
+        reject(err);
         console.error("[Deriv] WebSocket error:", err.message);
       });
 
       this.ws.on("close", (code, reason) => {
         console.log(`[Deriv] Connection closed (${code}: ${reason}). Reconnecting in 5s...`);
+        reject(new Error("Broker disconnected"));
         this._authorized = false;
+        this.authData = null;
         this.ws = null;
         if (this.streaming) {
           this.reconnectTimer = setTimeout(() => this.reconnect(), 5000);
@@ -315,7 +299,7 @@ class DerivClient {
 
   private send(payload: object): Promise<unknown> {
     // Railway research instances can collect quotes but must never change a broker position.
-    if (process.env["DERIV_RESEARCH_ONLY"] === "true" &&
+    if ((!allowed("demo") || !this._authorized || String(this.authData?.is_virtual) !== "1") &&
         ["buy", "buy_contract_for_multiple_accounts", "sell", "sell_contract_for_multiple_accounts",
          "contract_update", "cancel", "sell_expired"].some(key => Object.hasOwn(payload, key))) {
       return Promise.reject(new Error("Broker orders disabled on this research deployment"));
@@ -547,7 +531,7 @@ class DerivClient {
       console.error("[Deriv] Balance error:", response.error.message);
       return null;
     }
-    return { balance: response.balance.balance, currency: response.balance.currency };
+    return { balance: cents(response.balance.balance) / 100, currency: response.balance.currency };
   }
 
   async getPortfolio(): Promise<{ contracts: Array<{ contract_id: number; buy_price: number; payout: number; symbol: string; contract_type: string; currency: string }> } | null> {
@@ -558,22 +542,56 @@ class DerivClient {
       return null;
     }
     const portfolio = (response as Record<string, unknown>).portfolio as Record<string, unknown>;
-    const contracts = (portfolio?.contracts || []) as Array<{ contract_id: number; buy_price: number; payout: number; symbol: string; contract_type: string; currency: string }>;
+    check(Array.isArray(portfolio?.contracts), "Missing account portfolio");
+    const contracts = (portfolio.contracts) as Array<{ contract_id: number; buy_price: number; payout: number; symbol: string; contract_type: string; currency: string }>;
     return { contracts };
   }
 
-  async getOpenContractPnl(): Promise<{ totalBuyPrice: number; totalPayout: number; unrealizedPnl: number }> {
+  async getOpenContractPnl() {
     const portfolio = await this.getPortfolio();
-    if (!portfolio || portfolio.contracts.length === 0) {
-      return { totalBuyPrice: 0, totalPayout: 0, unrealizedPnl: 0 };
+    check(portfolio, "Portfolio unavailable");
+    let cost = 0, bids = 0;
+    for (const contract of portfolio.contracts) {
+      const p = await this.contractSnapshot(id(contract.contract_id));
+      check(["CALL","PUT"].includes(String(p.contract_type)), "Unsupported contract in account");
+      const value = brokerMark(p);
+      cost += value.cost;
+      bids += value.bid;
     }
-    let totalBuyPrice = 0;
-    let totalPayout = 0;
-    for (const c of portfolio.contracts) {
-      totalBuyPrice += c.buy_price;
-      totalPayout += c.payout;
+    return { totalBuyPrice: cost / 100, resaleValue: bids / 100, unrealizedPnl: (bids - cost) / 100 };
+  }
+
+  async contractSnapshot(contract: string): Promise<Row> {
+    check(this._authorized, "Disconnected");
+    const r = await this.send({ proposal_open_contract: 1, contract_id: Number(id(contract)) }) as Row;
+    const p = r.proposal_open_contract as Row;
+    check(!r.error && p && id(p.contract_id) === contract, "Broker contract unavailable");
+    return p;
+  }
+
+  async movements(from: number): Promise<Row[]> {
+    const result: Row[] = [];
+    const until = Math.floor(Date.now()/1000);
+    for (let offset = 0; offset < 5000; offset += 500) {
+      const r = await this.send({ statement: 1, limit: 500, offset, date_from: epoch(from), date_to: until }) as Row;
+      const rows = (r.statement as Row)?.transactions;
+      check(!r.error && Array.isArray(rows), "Statement unavailable");
+      result.push(...rows);
+      if (rows.length < 500) return result;
     }
-    return { totalBuyPrice, totalPayout, unrealizedPnl: totalPayout - totalBuyPrice };
+    throw new Error("Statement window exceeded, review required");
+  }
+
+  async optionQuote(symbol: string, type: "CALL" | "PUT", stake: number) {
+    check(this._authorized, "Disconnected");
+    const apiSymbol = getApiSymbol(symbol);
+    const result = await this.send({ contracts_for: apiSymbol }) as Row;
+    const available = (result.contracts_for as Row)?.available;
+    check(!result.error && Array.isArray(available), "No broker catalogue");
+    const request = proposalRequest(available, apiSymbol, type, stake);
+    const quote = await this.send(request) as Row;
+    check(!quote.error && quote.proposal, "Quote unavailable");
+    return { ...validateQuote(quote.proposal as Row, stake, Math.floor(Date.now()/1000)), type, symbol: apiSymbol };
   }
 
   async getSpotPrice(symbol: string): Promise<number | null> {
@@ -599,113 +617,24 @@ class DerivClient {
     return spot;
   }
 
-  async buyContract(params: {
-    symbol: string;
-    contractType: "CALL" | "PUT";
-    amount: number;
-    duration: number;
-    durationUnit: string;
-    limitOrder?: { stopLoss?: number; takeProfit?: number };
-  }): Promise<{ contractId: number; buyPrice: number; entrySpot: number } | null> {
-    if (!this._authorized) throw new Error("Not authorized");
-    console.log(`[Deriv] Opening ${params.contractType} on ${params.symbol} for $${params.amount}`);
-
-    const proposal: Record<string, unknown> = {
-      proposal: 1,
-      amount: params.amount,
-      basis: "stake",
-      contract_type: params.contractType,
-      currency: "USD",
-      duration: params.duration,
-      duration_unit: params.durationUnit,
-      symbol: params.symbol,
-    };
-
-    if (params.limitOrder?.stopLoss) {
-      proposal.limit_order = proposal.limit_order || {};
-      (proposal.limit_order as Record<string, unknown>).stop_loss = params.limitOrder.stopLoss;
-    }
-    if (params.limitOrder?.takeProfit) {
-      proposal.limit_order = proposal.limit_order || {};
-      (proposal.limit_order as Record<string, unknown>).take_profit = params.limitOrder.takeProfit;
-    }
-
-    const proposalResp = await this.send(proposal) as ProposalResponse;
-    if (proposalResp.error) {
-      console.error(`[Deriv] Proposal error:`, proposalResp.error.message);
-      return null;
-    }
-
-    const buyResp = await this.send({
-      buy: proposalResp.proposal.id,
-      price: params.amount,
-    }) as BuyContractResponse;
-
-    if (buyResp.error) {
-      console.error(`[Deriv] Buy error:`, buyResp.error.message);
-      return null;
-    }
-
-    const entrySpot = proposalResp.proposal.spot;
-    this.latestQuotes.set(params.symbol, entrySpot);
-
-    return {
-      contractId: buyResp.buy.contract_id,
-      buyPrice: buyResp.buy.buy_price,
-      entrySpot,
-    };
+  async buyContract(quote: { id: string; ask: number; timestamp: number }) {
+    check(allowed("demo") && this._authorized && account(this.authData, "demo"), "Orders disabled");
+    check(Math.floor(Date.now()/1000)-quote.timestamp <= 15, "Quote expired before submission");
+    const r = await this.send({ buy: quote.id, price: quote.ask / 100 }) as Row;
+    if (r.error) return null;
+    const fill = r.buy as Row;
+    check(fill && cents(fill.buy_price) > 0 && cents(fill.buy_price) <= quote.ask, "Unexpected buy response");
+    return { contract: id(fill.contract_id), buyId: id(fill.transaction_id), cost: cents(fill.buy_price),
+      time: epoch(fill.purchase_time ?? fill.start_time), balance: cents(fill.balance_after) };
   }
 
-  async sellContract(contractId: number, price?: number): Promise<{ soldFor: number; balanceAfter: number } | null> {
-    if (!this._authorized) throw new Error("Not authorized");
-    console.log(`[Deriv] Closing contract ${contractId}`);
-
-    const response = await this.send({
-      sell: contractId,
-      price: price ?? 0,
-    }) as SellContractResponse;
-
-    if (response.error) {
-      console.error(`[Deriv] Sell error:`, response.error.message);
-      return null;
-    }
-
-    return {
-      soldFor: response.sell.sold_for,
-      balanceAfter: response.sell.balance_after,
-    };
-  }
-
-  async updateStopLoss(contractId: number, stopLoss: number): Promise<boolean> {
-    if (!this._authorized) throw new Error("Not authorized");
-    const response = await this.send({
-      contract_update: 1,
-      contract_id: contractId,
-      limit_order: { stop_loss: stopLoss },
-    }) as Record<string, unknown>;
-
-    if (response.error) {
-      const err = response.error as Record<string, unknown>;
-      console.error(`[Deriv] Update SL error:`, err.message);
-      return false;
-    }
-    return true;
-  }
-
-  async updateTakeProfit(contractId: number, takeProfit: number): Promise<boolean> {
-    if (!this._authorized) throw new Error("Not authorized");
-    const response = await this.send({
-      contract_update: 1,
-      contract_id: contractId,
-      limit_order: { take_profit: takeProfit },
-    }) as Record<string, unknown>;
-
-    if (response.error) {
-      const err = response.error as Record<string, unknown>;
-      console.error(`[Deriv] Update TP error:`, err.message);
-      return false;
-    }
-    return true;
+  async sellContract(contract: string) {
+    check(allowed("demo") && this._authorized && account(this.authData, "demo"), "Orders disabled");
+    const r = await this.send({ sell: Number(id(contract)), price: 0 }) as Row;
+    if (r.error) return null;
+    const fill = r.sell as Row;
+    check(fill && id(fill.contract_id) === contract && cents(fill.sold_for) >= 0, "Unexpected sell response");
+    return { sellId: id(fill.transaction_id), proceeds: cents(fill.sold_for), balance: cents(fill.balance_after) };
   }
 
   getLatestQuote(symbol: string): number | null {
@@ -1013,11 +942,7 @@ export async function getDbApiTokenForMode(mode: TradingMode): Promise<string | 
   if (!key) return null;
   try {
     const rows = await db.select().from(platformStateTable).where(eq(platformStateTable.key, key));
-    let raw = rows[0]?.value || null;
-    if (!raw) {
-      const fallbackRows = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "deriv_api_token"));
-      raw = fallbackRows[0]?.value || null;
-    }
+    const raw = rows[0]?.value || null;
     if (!raw) return null;
     return decryptStoredSecret(raw);
   } catch {
@@ -1083,6 +1008,7 @@ export async function getDerivClientForMode(mode: TradingMode): Promise<DerivCli
     if (!derivClientDemo.isAuthorized) {
       await derivClientDemo.connect();
     }
+    account(derivClientDemo.authData, "demo");
     return derivClientDemo;
   } else {
     if (!derivClientReal || lastTokenReal !== token) {
@@ -1095,6 +1021,7 @@ export async function getDerivClientForMode(mode: TradingMode): Promise<DerivCli
     if (!derivClientReal.isAuthorized) {
       await derivClientReal.connect();
     }
+    account(derivClientReal.authData, "real");
     return derivClientReal;
   }
 }

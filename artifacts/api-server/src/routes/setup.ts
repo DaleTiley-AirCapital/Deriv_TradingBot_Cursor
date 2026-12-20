@@ -193,6 +193,11 @@ router.get("/setup/progress", (_req, res): void => {
 });
 
 router.post("/setup/initialise", async (_req, res): Promise<void> => {
+  const protectedRows = await db.execute(sql`SELECT 1 FROM option_ledger WHERE status <> 'rejected'
+    UNION ALL SELECT 1 FROM trades WHERE mode <> 'paper' LIMIT 1`);
+  if (protectedRows.rows.length) {
+    res.status(409).json({error:"Setup cannot erase broker history. Use a separate research database."}); return;
+  }
   if (setupProgress.running) {
     res.json({ started: false, message: "Setup is already running.", totalEvents: setupProgress.events.length });
     return;
@@ -282,7 +287,7 @@ async function runSetupInBackground(send: (data: Record<string, unknown>) => voi
     console.log("[Setup] Clearing derived data tables (preserving candles if present)...");
     await db.delete(backtestRunsTable);
     await db.delete(backtestTradesTable);
-    await db.delete(tradesTable);
+    await db.delete(tradesTable).where(eq(tradesTable.mode, "paper"));
     await db.delete(signalLogTable);
     await db.delete(ticksTable);
     await db.delete(spikeEventsTable);
@@ -721,6 +726,11 @@ async function runSetupInBackground(send: (data: Record<string, unknown>) => voi
 }
 
 router.post("/setup/reset", async (_req, res): Promise<void> => {
+  const protectedRows = await db.execute(sql`SELECT 1 FROM option_ledger WHERE status <> 'rejected'
+    UNION ALL SELECT 1 FROM trades WHERE mode <> 'paper' LIMIT 1`);
+  if (protectedRows.rows.length) {
+    res.status(409).json({error:"Setup cannot erase broker history. Use a separate research database."}); return;
+  }
   try {
     const API_KEY_KEYS = ["deriv_api_token", "deriv_api_token_demo", "deriv_api_token_real", "openai_api_key"];
 
@@ -733,7 +743,7 @@ router.post("/setup/reset", async (_req, res): Promise<void> => {
 
     await db.delete(backtestTradesTable);
     await db.delete(backtestRunsTable);
-    await db.delete(tradesTable);
+    await db.delete(tradesTable).where(eq(tradesTable.mode, "paper"));
     await db.delete(signalLogTable);
     await db.delete(featuresTable);
     await db.delete(modelRunsTable);

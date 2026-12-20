@@ -1,3 +1,4 @@
+import { allowed } from "../core/optionAccounting.js";
 import { Router, type IRouter } from "express";
 import { eq } from "drizzle-orm";
 import { db, platformStateTable } from "@workspace/db";
@@ -49,8 +50,8 @@ async function fetchAccountSnapshot(mode: "demo" | "real"): Promise<AccountSnaps
     const accountType = auth ? String(auth.account_type || auth.landing_company_name || "") : null;
     const balance = balanceData.balance;
     const marginVal = portfolioPnl.totalBuyPrice;
-    const equityVal = balance + portfolioPnl.unrealizedPnl;
-    const freeMargin = Math.max(0, equityVal - marginVal);
+    const equityVal = balance + portfolioPnl.resaleValue;
+    const freeMargin = balance;
     const marginLevelPct = marginVal > 0 ? (equityVal / marginVal) * 100 : null;
 
     return {
@@ -94,13 +95,16 @@ router.post("/account/set-mode", async (req, res): Promise<void> => {
     return;
   }
 
+  if (mode === "live" && !allowed("demo")) {
+    res.status(403).json({success:false, message:"Broker orders disabled."}); return;
+  }
   if (mode === "paper") {
     await db.insert(platformStateTable).values({ key: "paper_mode_active", value: "true" })
       .onConflictDoUpdate({ target: platformStateTable.key, set: { value: "true", updatedAt: new Date() } });
   } else if (mode === "live") {
     const tokenRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "deriv_api_token")).limit(1);
     const demoTokenRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "deriv_api_token_demo")).limit(1);
-    if ((!tokenRow.length || !tokenRow[0].value) && (!demoTokenRow.length || !demoTokenRow[0].value)) {
+    if (!demoTokenRow.length || !demoTokenRow[0].value) {
       res.status(403).json({
         success: false,
         message: "Live trading requires a Deriv API token. Set it in Settings → API Keys first.",

@@ -1,3 +1,6 @@
+import { enterOption, requestOptionExit } from "./optionLedger.js";
+import { allowed } from "./optionAccounting.js";
+import { sql } from "drizzle-orm";
 import { db, tradesTable, platformStateTable, behaviorEventsTable } from "@workspace/db";
 import { eq, and, desc } from "drizzle-orm";
 import { getDerivClientForMode, getDerivClientWithDbToken, getModeCapitalKey, getModeCapitalDefault } from "../infrastructure/deriv.js";
@@ -283,6 +286,8 @@ export function calculateProfitTrailingStop(params: {
 
 
 export async function openPosition(decision: AllocationDecision, atrPct: number, mode: TradingMode): Promise<number | null> {
+  // Legacy signals lack durable candidate IDs and may only drive the simulator.
+  if (mode !== "paper") return null;
   const { signal } = decision;
 
   const states = await db.select().from(platformStateTable);
@@ -295,21 +300,7 @@ export async function openPosition(decision: AllocationDecision, atrPct: number,
 
   const client = await getDerivClientForMode(mode);
 
-  if ((mode === "demo" || mode === "real") && client) {
-    try {
-      if (!client.isStreaming()) {
-        await client.connect();
-      }
-      const balanceData = await client.getAccountBalance();
-      if (balanceData) {
-        equity = balanceData.balance;
-      }
-    } catch (err) {
-      console.warn(`[TradeEngine] Could not fetch ${mode} balance, using configured capital:`, err instanceof Error ? err.message : err);
-    }
-  }
-
-  const prefix = mode === "paper" ? "paper" : mode === "demo" ? "demo" : "real";
+  const prefix = "paper";
   const modeMaxTrades = parseInt(
     stateMap[`${prefix}_max_open_trades`] || String(MAX_OPEN_TRADES)
   );
@@ -412,58 +403,7 @@ export async function openPosition(decision: AllocationDecision, atrPct: number,
 
   const entryTs = new Date();
 
-  if ((mode === "demo" || mode === "real") && client) {
-    try {
-      if (!client.isStreaming()) {
-        await client.connect();
-      }
-    } catch {
-      console.log(`[TradeEngine] [${mode.toUpperCase()}] Could not connect Deriv client for trading`);
-      return null;
-    }
-
-    const contractType = signal.direction === "buy" ? "CALL" as const : "PUT" as const;
-    const result = await client.buyContract({
-      symbol: signal.symbol,
-      contractType,
-      amount: sizing.size,
-      duration: 5,
-      durationUnit: "d",
-      limitOrder: {
-        stopLoss: Math.abs(spotPrice - sl),
-        takeProfit: Math.abs(tp - spotPrice),
-      },
-    });
-
-    if (!result) {
-      console.log(`[TradeEngine] [${mode.toUpperCase()}] Failed to open position on ${signal.symbol}`);
-      return null;
-    }
-
-    const [inserted] = await db.insert(tradesTable).values({
-      brokerTradeId: String(result.contractId),
-      symbol: signal.symbol,
-      strategyName: signal.strategyName,
-      side: signal.direction,
-      entryPrice: result.entrySpot,
-      sl,
-      tp,
-      size: sizing.size,
-      status: "open",
-      mode,
-      confidence: signal.confidence,
-      trailingStopPct: PROFIT_TRAILING_DRAWDOWN_PCT,
-      peakPrice: result.entrySpot,
-      maxExitTs: null,
-      currentPrice: result.entrySpot,
-      notes: `V3 SRFib 1:5RR | Strategy: ${signal.strategyName} | Reason: ${signal.reason}`,
-    }).returning();
-
-    const tpDistPct = Math.abs(tp - result.entrySpot) / result.entrySpot * 100;
-    const slDistPct = Math.abs(sl - result.entrySpot) / result.entrySpot * 100;
-    console.log(`[TradeEngine] Opened ${mode.toUpperCase()} ${signal.direction} on ${signal.symbol} @ ${result.entrySpot} | Size: $${sizing.size.toFixed(2)} | TP: ${tp.toFixed(4)} (${tpDistPct.toFixed(4)}%) | SL: ${sl.toFixed(4)} (${slDistPct.toFixed(4)}%)`);
-    return inserted.id;
-  } else {
+  {
     const [inserted] = await db.insert(tradesTable).values({
       symbol: signal.symbol,
       strategyName: signal.strategyName,
@@ -513,12 +453,13 @@ export async function manageOpenPositions(): Promise<void> {
   for (const trade of openTrades) {
     try {
       const tradeMode = trade.mode as TradingMode;
+      if (tradeMode !== "paper" && !allowed(tradeMode)) continue;
       const modeClient = await getDerivClientForMode(tradeMode);
       const activeClient = modeClient || fallbackClient;
 
       if (!activeClient) continue;
 
-      const currentPrice = activeClient.getLatestQuote(trade.symbol);
+      const currentPrice = activeClient.getLatestQuote(trade.symbol) ?? fallbackClient?.getLatestQuote(trade.symbol);
       if (!currentPrice) continue;
 
       await db.update(tradesTable)
@@ -526,9 +467,6 @@ export async function manageOpenPositions(): Promise<void> {
         .where(eq(tradesTable.id, trade.id));
 
       const direction = trade.side as "buy" | "sell";
-      const floatingPnl = direction === "buy"
-        ? ((currentPrice - trade.entryPrice) / trade.entryPrice)
-        : ((trade.entryPrice - currentPrice) / trade.entryPrice);
 
       // ── Per-trade adverse tick tracking ──────────────────────────────────
       // Mirrors backtestRunner's adverseCandleCount: count consecutive ticks
@@ -615,9 +553,6 @@ export async function manageOpenPositions(): Promise<void> {
         .where(eq(tradesTable.id, trade.id));
 
       if (slChanged) {
-        if ((tradeMode === "demo" || tradeMode === "real") && trade.brokerTradeId && modeClient) {
-          await modeClient.updateStopLoss(parseInt(trade.brokerTradeId), Math.abs(barState.sl - trade.entryPrice));
-        }
         console.log(`[TradeEngine] Updated SL for trade #${trade.id} → ${barState.sl.toFixed(4)} (stage=${barState.stage})`);
       }
       if (barState.bePromoted) {
@@ -669,7 +604,7 @@ export async function manageOpenPositions(): Promise<void> {
     }
   }
 
-  const modes: TradingMode[] = ["paper", "demo", "real"];
+  const modes: TradingMode[] = ["paper"];
   for (const m of modes) {
     try {
       await checkAndAutoExtract(m);
@@ -736,6 +671,7 @@ export async function openPositionV3(params: {
     );
   }
 
+  if (mode !== "paper" && !allowed(mode)) return null;
   const client = await getDerivClientForMode(mode);
   const states = await db.select().from(platformStateTable);
   const stateMap: Record<string, string> = {};
@@ -745,12 +681,11 @@ export async function openPositionV3(params: {
   const capitalDefault = getModeCapitalDefault(mode);
   let equity = parseFloat(stateMap[capitalKey] || stateMap["total_capital"] || capitalDefault);
 
-  if ((mode === "demo" || mode === "real") && client) {
-    try {
-      if (!client.isStreaming()) await client.connect();
-      const balanceData = await client.getAccountBalance();
-      if (balanceData) equity = balanceData.balance;
-    } catch { /* use configured capital */ }
+  if (mode !== "paper") {
+    if (!client) return null;
+    const balance = await client.getAccountBalance();
+    if (!balance || balance.currency !== "USD") return null;
+    equity = balance.balance;
   }
 
   let spotPrice = features.latestClose;
@@ -814,48 +749,10 @@ export async function openPositionV3(params: {
   const notes = `V3 HybridStaged | engine=${engineName} | conf=${confidence.toFixed(3)}` +
     (runtimeCalibration ? ` | calib_run=${runtimeCalibration.sourceRunId}` : "");
 
-  if ((mode === "demo" || mode === "real") && client) {
-    try {
-      if (!client.isStreaming()) await client.connect();
-      const contractType = direction === "buy" ? "CALL" as const : "PUT" as const;
-      const result = await client.buyContract({
-        symbol,
-        contractType,
-        amount: capitalAmount,
-        duration: 5,
-        durationUnit: "d",
-        limitOrder: { stopLoss: Math.abs(spotPrice - sl), takeProfit: Math.abs(tp - spotPrice) },
-      });
-      if (!result) return null;
-      const [inserted] = await db.insert(tradesTable).values({
-        brokerTradeId: String(result.contractId),
-        symbol,
-        serviceId,
-        serviceCandidateId,
-        allocatorDecisionId,
-        runtimeArtifactId,
-        lifecyclePlanId,
-        sourcePolicyId,
-        attributionPath,
-        strategyName: engineName,
-        side: direction,
-        entryPrice: result.entrySpot,
-        sl, tp,
-        size: capitalAmount,
-        status: "open",
-        mode,
-        confidence,
-        trailingStopPct,
-        peakPrice: result.entrySpot,
-        currentPrice: result.entrySpot,
-        notes,
-      }).returning();
-      console.log(`[TradeEngine/V3] Opened ${mode.toUpperCase()} ${direction} ${symbol} @ ${result.entrySpot} | engine=${engineName} | size=$${capitalAmount.toFixed(2)}`);
-      return inserted.id;
-    } catch (err) {
-      console.error(`[TradeEngine/V3] Failed to open ${mode} position:`, err instanceof Error ? err.message : err);
-      return null;
-    }
+  if (mode !== "paper") {
+    return enterOption(mode, { mode, symbol, serviceId, serviceCandidateId, allocatorDecisionId, runtimeArtifactId,
+      lifecyclePlanId, sourcePolicyId, attributionPath, strategyName: engineName, side: direction, entryPrice: spotPrice,
+      sl, tp, size: capitalAmount, confidence, trailingStopPct, notes });
   }
 
   // Paper mode
@@ -889,51 +786,34 @@ export async function openPositionV3(params: {
 }
 
 async function closePosition(tradeId: number, exitPrice: number, exitReason: string): Promise<void> {
-  // Clean up per-trade context state
-  liveAdverseCount.delete(tradeId);
-  livePrevPrice.delete(tradeId);
-
   const [trade] = await db.select().from(tradesTable).where(eq(tradesTable.id, tradeId));
-  if (!trade) return;
-
+  if (!trade || trade.status !== "open") return;
+  if (trade.mode !== "paper") {
+    if (trade.mode === "demo" || trade.mode === "real") await requestOptionExit(tradeId, trade.mode, exitReason);
+    return;
+  }
+  if (trade.brokerTradeId || !(trade.entryPrice > 0) || !Number.isFinite(exitPrice)) return;
   const direction = trade.side as "buy" | "sell";
   const pnl = direction === "buy"
     ? ((exitPrice - trade.entryPrice) / trade.entryPrice) * trade.size
     : ((trade.entryPrice - exitPrice) / trade.entryPrice) * trade.size;
-
-  const tradeMode = trade.mode as TradingMode;
-  if ((tradeMode === "demo" || tradeMode === "real") && trade.brokerTradeId) {
-    try {
-      const client = await getDerivClientForMode(tradeMode);
-      if (client) {
-        await client.sellContract(parseInt(trade.brokerTradeId));
-      }
-    } catch (err) {
-      console.error(`[TradeEngine] Failed to sell contract on Deriv:`, err instanceof Error ? err.message : err);
-    }
-  }
-
-  await db.update(tradesTable)
-    .set({
-      status: "closed",
-      exitTs: new Date(),
-      exitPrice,
-      pnl,
-      exitReason,
-      currentPrice: exitPrice,
-    })
-    .where(eq(tradesTable.id, tradeId));
-
+  const tradeMode = "paper";
   const capitalKey = getModeCapitalKey(tradeMode);
-  const capitalDefault = getModeCapitalDefault(tradeMode);
-  const currentCapitalRows = await db.select().from(platformStateTable).where(eq(platformStateTable.key, capitalKey));
-  const currentCapital = parseFloat(currentCapitalRows[0]?.value || capitalDefault);
-  const newCapital = currentCapital + pnl;
-  await db.insert(platformStateTable).values({ key: capitalKey, value: String(newCapital) })
-    .onConflictDoUpdate({ target: platformStateTable.key, set: { value: String(newCapital), updatedAt: new Date() } });
-
-  console.log(`[TradeEngine] Closed trade #${tradeId} (${trade.symbol} ${trade.side} [${tradeMode}]) | Exit: ${exitPrice.toFixed(4)} | P&L: $${pnl.toFixed(2)} | Capital: $${currentCapital.toFixed(2)} → $${newCapital.toFixed(2)} | Reason: ${exitReason}`);
-
+  const initial = Number(getModeCapitalDefault(tradeMode));
+  const changed = await db.transaction(async tx => {
+    const rows = await tx.update(tradesTable).set({ status: "closed", exitTs: new Date(), exitPrice,
+      pnl, exitReason, currentPrice: exitPrice }).where(and(eq(tradesTable.id, tradeId),
+      eq(tradesTable.status, "open"), eq(tradesTable.mode, "paper"))).returning({ id: tradesTable.id });
+    if (!rows.length) return false;
+    await tx.insert(platformStateTable).values({ key: capitalKey, value: String(initial + pnl) })
+      .onConflictDoUpdate({ target: platformStateTable.key, set: {
+        value: sql`(${platformStateTable.value}::numeric + ${pnl}::numeric)::text`, updatedAt: new Date()
+      } });
+    return true;
+  });
+  if (!changed) return;
+  liveAdverseCount.delete(tradeId);
+  livePrevPrice.delete(tradeId);
   // ── Live outcome scaffold: record closed event for behavior profiling ──────
   // Durable storage: behavior events are persisted to the behavior_events table
   // AND recorded in the in-memory store so the profiler can read them immediately.
