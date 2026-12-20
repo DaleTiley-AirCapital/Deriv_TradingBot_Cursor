@@ -249,6 +249,12 @@ function StatusRow({
 }
 
 export default function Overview() {
+  const { data: keyStatus, isError: statusUnavailable } = useQuery<{ has_deriv_token: boolean }>({
+    queryKey: ["api/settings/api-key-status"],
+    queryFn: () => apiFetch("api/settings/api-key-status"),
+    staleTime: 0,
+    refetchOnWindowFocus: true,
+  });
   const { data: overview, isLoading: overviewLoading } = useQuery<OverviewAPI>({
     queryKey: ["api/overview"],
     queryFn: () => apiFetch("api/overview"),
@@ -314,6 +320,8 @@ export default function Overview() {
   const legacyOpenTrades = openTrades.filter((trade) => trade.attribution === "legacy_pre_v3_1_allocator_path");
 
   const warnings: string[] = [];
+  if (statusUnavailable) warnings.push("Unable to check the saved Deriv connection.");
+  else if (keyStatus?.has_deriv_token === false) warnings.push("This database has no saved Deriv token. Review Streaming & Connectivity in Settings.");
   if (overview?.killSwitchActive) warnings.push("Kill switch is active - all new signals are being rejected.");
   if (overview && !overview.streamingOnline) warnings.push("Tick streaming is offline - candles may not update in real time.");
   if (overview?.scannerRunning === false) warnings.push("Signal scanner is not running - no new decisions will be logged.");

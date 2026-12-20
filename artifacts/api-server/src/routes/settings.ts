@@ -1,6 +1,6 @@
 import { allowed } from "../core/optionAccounting.js";
 import { Router, type IRouter } from "express";
-import { eq } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { db, platformStateTable, candlesTable, tradesTable } from "@workspace/db";
 import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "crypto";
 import { checkOpenAiHealth } from "../infrastructure/openai.js";
@@ -268,14 +268,16 @@ router.post("/settings", async (req, res): Promise<void> => {
 });
 
 router.get("/settings/api-key-status", async (_req, res): Promise<void> => {
-  const states = await db.select().from(platformStateTable);
-  const stateMap: Record<string, string> = {};
-  for (const s of states) stateMap[s.key] = s.value;
-
+  // Only project key names. Dashboard access must never depend on retrieving credentials.
+  const derivKeys = ["deriv_api_token", "deriv_api_token_demo", "deriv_api_token_real"];
+  const rows = await db.select({ key: platformStateTable.key }).from(platformStateTable)
+    .where(and(inArray(platformStateTable.key, [...derivKeys, "openai_api_key"]), sql`length(trim(${platformStateTable.value})) > 0`));
+  const saved = new Set(rows.map(row => row.key));
   res.json({
-    deriv_api_token_demo_set: !!stateMap["deriv_api_token_demo"],
-    deriv_api_token_real_set: !!stateMap["deriv_api_token_real"],
-    openai_api_key_set: !!stateMap["openai_api_key"],
+    has_deriv_token: derivKeys.some(key => saved.has(key)),
+    deriv_api_token_demo_set: saved.has("deriv_api_token_demo"),
+    deriv_api_token_real_set: saved.has("deriv_api_token_real"),
+    openai_api_key_set: saved.has("openai_api_key"),
   });
 });
 
