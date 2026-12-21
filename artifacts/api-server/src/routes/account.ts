@@ -30,7 +30,7 @@ async function fetchAccountSnapshot(mode: "demo" | "real"): Promise<AccountSnaps
     const client = await getDerivClientForMode(mode);
     if (!client) return { ...EMPTY_ACCOUNT, error: `No ${mode} API token configured.` };
 
-    if (!client.isStreaming()) {
+    if (!client.isAuthorized) {
       try { await client.connect(); } catch {
         return { ...EMPTY_ACCOUNT, error: `Could not connect to Deriv ${mode} API.` };
       }

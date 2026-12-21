@@ -53,7 +53,9 @@ interface SymbolDiagnostic {
   streaming: boolean;
   streamingState: string;
   apiSymbol: string | null;
-  lastTick?: number | null;
+  lastTickTs?: number | null;
+  tickCount5min?: number;
+  stale?: boolean;
 }
 
 interface DataStatusSymbol {
@@ -333,7 +335,7 @@ function SymbolStreamRow({ sym, diag, coverage, onToggle }: {
   onToggle: (sym: string, enable: boolean) => Promise<void>;
 }) {
   const [busy, setBusy] = useState(false);
-  const [optimisticState, setOptimisticState] = useState<string | null>(null);
+  const [toggleError, setToggleError] = useState<string | null>(null);
 
   const serverState: string = (() => {
     if (diag?.streamingState) return diag.streamingState;
@@ -343,18 +345,14 @@ function SymbolStreamRow({ sym, diag, coverage, onToggle }: {
     return "no_data";
   })();
 
-  const effectiveState = optimisticState ?? serverState;
-
-  useEffect(() => {
-    if (diag?.streamingState) setOptimisticState(null);
-  }, [diag?.streamingState]);
+  const effectiveState = serverState;
 
   async function toggle() {
     const wantEnable = effectiveState !== "streaming";
     setBusy(true);
-    setOptimisticState(wantEnable ? "streaming" : "disabled");
+    setToggleError(null);
     try { await onToggle(sym, wantEnable); }
-    catch { setOptimisticState(null); }
+    catch (err) { setToggleError(err instanceof Error ? err.message : "Stream change failed"); }
     finally { setBusy(false); }
   }
 
@@ -369,6 +367,12 @@ function SymbolStreamRow({ sym, diag, coverage, onToggle }: {
       <td className="py-2.5 px-3">
         <div className="flex items-center gap-2">
           <StreamState state={effectiveState} />
+          {diag?.streaming && diag.lastTickTs && (
+            <span className="text-[11px] text-muted-foreground tabular-nums">
+              {new Date(diag.lastTickTs).toLocaleTimeString()} · {diag.tickCount5min} ticks in 5m
+            </span>
+          )}
+          {toggleError && <span role="alert" className="text-xs text-red-400">{toggleError}</span>}
         </div>
       </td>
       <td className="py-2.5 px-3 tabular-nums text-xs text-muted-foreground">
@@ -1541,10 +1545,26 @@ export default function DataManager() {
   const streamingCount = diagSymbols.filter(d => d.streamingState === "streaming").length;
   const registeredCount = diagSymbols.filter(d => d.streamingState !== "no_data").length;
   const streamingDiag = diagSymbols.filter(d => d.streamingState === "streaming");
-  const staleStreamingCount = streamingDiag.filter(d => {
-    if (d.streamingState !== "streaming" || !d.lastTick) return false;
-    return Date.now() - d.lastTick > 120_000;
-  }).length;
+  const staleStreamingCount = diagSymbols.filter(d => d.stale).length;
+  const [starting, setStarting] = useState(false);
+  const [streamError, setStreamError] = useState("");
+  const liveResearch = ACTIVE_SYMBOLS.filter(s => streamingDiag.some(d => d.symbol === s));
+  async function startResearch() {
+    setStarting(true);
+    setStreamError("");
+    try {
+      await apiFetch("data/stream/start", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbols: ACTIVE_SYMBOLS }),
+      });
+    } catch (error) {
+      setStreamError(error instanceof Error ? error.message : "Could not start research feeds");
+    } finally {
+      await refetchDiag();
+      queryClient.invalidateQueries({ queryKey: getGetDataStatusQueryKey() });
+      setStarting(false);
+    }
+  }
 
   async function toggleStream(sym: string, enable: boolean) {
     await apiFetch(`diagnostics/symbols/${sym}/streaming`, {
@@ -1552,14 +1572,14 @@ export default function DataManager() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ enabled: enable }),
     });
-    refetchDiag();
+    await refetchDiag();
     queryClient.invalidateQueries({ queryKey: getGetDataStatusQueryKey() });
   }
 
   const allSymbolRows = useMemo(() => {
     const diagMap = new Map(diagSymbols.filter(d => !!d.symbol).map(d => [d.symbol, d]));
     const coverageMap = new Map((researchData?.symbols ?? []).map(s => [s.symbol, s]));
-    return ALL_28_SYMBOLS.map(sym => ({
+    return [...ACTIVE_SYMBOLS, ...ALL_28_SYMBOLS.filter(s => !ACTIVE_SYMBOLS.includes(s))].map(sym => ({
       sym,
       diag: diagMap.get(sym),
       coverage: coverageMap.get(sym),
@@ -1625,7 +1645,19 @@ export default function DataManager() {
       {/* ── Symbol State ── */}
       {tab === "streaming" && (
         <div className="rounded-xl border border-border/50 bg-card overflow-hidden">
-          <div className="px-4 py-3 border-b border-border/30 flex items-center justify-between">
+          <div className="px-4 py-3 flex flex-wrap gap-3 items-center justify-between border-b border-border/40 bg-primary/5">
+            <div>
+              <h2 className="font-semibold text-sm">Research feeds · {liveResearch.length}/{ACTIVE_SYMBOLS.length} live</h2>
+              <p className="text-xs text-muted-foreground mt-1">{ACTIVE_SYMBOLS.join(" · ")} · Market data only</p>
+              {streamError && <p role="alert" className="text-xs text-red-400 mt-1">{streamError}</p>}
+            </div>
+            <button onClick={startResearch} disabled={starting || liveResearch.length === ACTIVE_SYMBOLS.length}
+              className="inline-flex items-center gap-2 px-3 py-2 rounded-md text-xs font-medium bg-primary text-primary-foreground disabled:opacity-60">
+              <Radio className="w-4 h-4" />
+              {starting ? "Waiting for ticks…" : liveResearch.length === ACTIVE_SYMBOLS.length ? "All research feeds live" : "Stream research symbols"}
+            </button>
+          </div>
+          <div className="px-4 py-3 border-b border-border/30 flex flex-wrap gap-2 items-center justify-between">
             <div>
               <h2 className="text-sm font-semibold flex items-center gap-2">
                 <Radio className="w-4 h-4 text-primary" /> Per-Symbol Streaming State

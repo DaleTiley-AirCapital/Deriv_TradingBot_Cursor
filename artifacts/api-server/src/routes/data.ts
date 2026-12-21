@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import { desc, eq, sql, and } from "drizzle-orm";
 import { db, ticksTable, candlesTable, spikeEventsTable, platformStateTable } from "@workspace/db";
-import { getDerivClientWithDbToken, ACTIVE_TRADING_SYMBOLS, getEnabledSymbols } from "../infrastructure/deriv.js";
+import { getMarketDataClient, ACTIVE_TRADING_SYMBOLS, getEnabledSymbols } from "../infrastructure/deriv.js";
 
 const router: IRouter = Router();
 
@@ -26,14 +26,14 @@ router.post("/data/stream/start", async (req, res): Promise<void> => {
   const enabledSymbols = await getEnabledSymbols();
   const { symbols = enabledSymbols } = req.body ?? {};
 
-  const validSymbols = (symbols as string[]).filter(s => ACTIVE_TRADING_SYMBOLS.includes(s));
+  const validSymbols = Array.isArray(symbols) ? ACTIVE_TRADING_SYMBOLS.filter(s => symbols.includes(s)) : [];
   if (validSymbols.length === 0) {
     res.status(400).json({ error: `No valid symbols provided. Active symbols: ${ACTIVE_TRADING_SYMBOLS.join(", ")}` });
     return;
   }
 
   try {
-    const client = await getDerivClientWithDbToken();
+    const client = getMarketDataClient();
     await client.startStreaming(validSymbols);
     res.json({ success: true, message: `Live tick stream started for: ${validSymbols.join(", ")}` });
   } catch (err: unknown) {
@@ -44,8 +44,8 @@ router.post("/data/stream/start", async (req, res): Promise<void> => {
 
 router.post("/data/stream/stop", async (_req, res): Promise<void> => {
   try {
-    const client = await getDerivClientWithDbToken();
-    await client.stopStreaming();
+    const client = getMarketDataClient();
+    await client.pauseStreaming();
     res.json({ success: true, message: "Live tick stream stopped." });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : "Unknown error";
@@ -60,18 +60,12 @@ router.get("/data/status", async (_req, res): Promise<void> => {
 
   const tickCountResult = await db.select({ count: sql<number>`count(*)` }).from(ticksTable);
 
-  let streamingSymbols: string[] = [];
-  try {
-    const client = await getDerivClientWithDbToken();
-    streamingSymbols = client.getSubscribedSymbols();
-  } catch {
-    streamingSymbols = (stateMap["streaming_symbols"] || "").split(",").filter(Boolean);
-  }
+  const streamingSymbols = getMarketDataClient().getSubscribedSymbols();
 
   const paperActive = stateMap["paper_mode_active"] === "true";
   const demoActive  = stateMap["demo_mode_active"] === "true";
   const realActive  = stateMap["real_mode_active"] === "true";
-  const isStreaming  = stateMap["streaming"] === "true";
+  const isStreaming = streamingSymbols.length > 0;
   let derivedMode = "idle";
   if (realActive)       derivedMode = "live";
   else if (demoActive)  derivedMode = "demo";
@@ -83,7 +77,7 @@ router.get("/data/status", async (_req, res): Promise<void> => {
     streaming: isStreaming,
     lastSyncAt: stateMap["last_sync_at"] || null,
     tickCount: Number(tickCountResult[0]?.count || 0),
-    symbols: streamingSymbols.length > 0 ? streamingSymbols : ACTIVE_TRADING_SYMBOLS,
+    symbols: streamingSymbols,
   });
 });
 

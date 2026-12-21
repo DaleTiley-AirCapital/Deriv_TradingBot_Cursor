@@ -1,6 +1,7 @@
 import { db, platformStateTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
-import { getDerivClientWithDbToken } from "./deriv.js";
+import { getMarketDataClient } from "./deriv.js";
+import { normalizeSymbol } from "./publicMarket.js";
 import {
   V1_DEFAULT_SYMBOLS,
   ACTIVE_TRADING_SYMBOLS,
@@ -28,17 +29,7 @@ export interface SymbolStatus {
   error: string | null;
 }
 
-interface ActiveSymbol {
-  symbol: string;
-  display_name: string;
-  market: string;
-  market_display_name: string;
-  submarket: string;
-  submarket_display_name: string;
-  symbol_type: string;
-  is_trading_suspended: number;
-  exchange_is_open: number;
-}
+type ActiveSymbol = ReturnType<typeof normalizeSymbol>;
 
 const SYMBOL_ALIASES: Record<string, string[]> = {
   "BOOM1000":  ["BOOM1000", "BOOM1000_"],
@@ -200,7 +191,7 @@ function resolveStreamingState(
   validated: boolean,
 ): SymbolStreamingState {
   if (disabledSymbols.has(symbol)) return "disabled";
-  if (health?.streaming) return "streaming";
+  if (health?.streaming && Date.now() - health.lastTickTs <= STALE_THRESHOLD_MS) return "streaming";
   if (validated) return "available";
   return "idle";
 }
@@ -213,15 +204,14 @@ export async function validateActiveSymbols(
   }
 
   try {
-    const client = await getDerivClientWithDbToken();
-    const response = await (client as any).send({ active_symbols: "brief", product_type: "basic" }) as Record<string, unknown>;
+    const response = await getMarketDataClient().marketRequest({ active_symbols: "brief" });
 
     if (response.error) {
       console.error("[SymbolValidator] Failed to fetch active symbols:", (response.error as any).message);
       return validatedSymbolMap;
     }
 
-    const activeSymbols = (response.active_symbols || []) as ActiveSymbol[];
+    const activeSymbols = ((response.active_symbols || []) as Record<string, unknown>[]).map(normalizeSymbol);
     const activeMap = new Map<string, ActiveSymbol>();
     for (const s of activeSymbols) {
       activeMap.set(s.symbol, s);
@@ -317,7 +307,7 @@ export function getAllSymbolStatuses(): SymbolStatus[] {
     const validated  = validatedSymbolMap.get(symbol);
     const health     = symbolHealthStore.get(symbol);
     const isStale    = health ? (now - health.lastTickTs > STALE_THRESHOLD_MS && health.streaming) : false;
-    const streaming  = !disabledSymbols.has(symbol) && (health?.streaming || false);
+    const streaming  = !isStale && !disabledSymbols.has(symbol) && (health?.streaming || false);
 
     const streamingState = resolveStreamingState(symbol, health, !!validated);
 
@@ -337,7 +327,7 @@ export function getAllSymbolStatuses(): SymbolStatus[] {
       lastTickValue:   health?.lastTickValue || null,
       tickCount5min:   health?.tickTimestamps.filter(t => t > now - 300_000).length || 0,
       stale:           isStale,
-      error:           !validated ? "Not found in active symbols" : (health?.error || null),
+      error:           health?.error ?? (lastValidationTs && !validated ? "Not found in active symbols" : null),
     };
   });
 }

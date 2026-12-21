@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import { desc, eq, sql, and } from "drizzle-orm";
 import { db, tradesTable, platformStateTable, signalLogTable } from "@workspace/db";
-import { getActiveModes, getModeCapitalKey, getModeCapitalDefault, getDerivClientWithDbToken } from "../infrastructure/deriv.js";
+import { getActiveModes, getModeCapitalKey, getModeCapitalDefault, getMarketDataClient } from "../infrastructure/deriv.js";
 import type { TradingMode } from "../infrastructure/deriv.js";
 import { getSchedulerStatus } from "../infrastructure/scheduler.js";
 
@@ -149,7 +149,7 @@ router.get("/overview", async (_req, res): Promise<void> => {
     let streamingOnline = false;
     let subscribedSymbolCount = 0;
     try {
-      const client = await getDerivClientWithDbToken();
+      const client = getMarketDataClient();
       streamingOnline = client.isStreaming();
       subscribedSymbolCount = client.getSubscribedSymbols().length;
     } catch {}

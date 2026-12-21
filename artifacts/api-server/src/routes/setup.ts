@@ -1,7 +1,7 @@
 import { Router, type IRouter } from "express";
 import { eq, and, inArray, count, sql } from "drizzle-orm";
 import { db, candlesTable, backtestRunsTable, backtestTradesTable, platformStateTable, tradesTable, signalLogTable, ticksTable, spikeEventsTable, featuresTable, modelRunsTable } from "@workspace/db";
-import { getDerivClientWithDbToken, getDbApiTokenForMode, ACTIVE_TRADING_SYMBOLS } from "../infrastructure/deriv.js";
+import { getMarketDataClient, getDerivClientWithDbToken, getDbApiTokenForMode, ACTIVE_TRADING_SYMBOLS } from "../infrastructure/deriv.js";
 import { checkOpenAiHealth, isOpenAIConfigured } from "../infrastructure/openai.js";
 import { getApiSymbol, validateActiveSymbols } from "../infrastructure/symbolValidator.js";
 import { reconcileSymbolData } from "../core/dataIntegrity.js";
@@ -678,7 +678,7 @@ async function runSetupInBackground(send: (data: Record<string, unknown>) => voi
     });
 
     try {
-      const streamClient = await getDerivClientWithDbToken();
+      const streamClient = getMarketDataClient();
       await streamClient.startStreaming(ACTIVE_TRADING_SYMBOLS);
       await db.insert(platformStateTable).values({ key: "streaming", value: "true" })
         .onConflictDoUpdate({ target: platformStateTable.key, set: { value: "true", updatedAt: new Date() } });

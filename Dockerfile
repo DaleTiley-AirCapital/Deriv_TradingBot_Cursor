@@ -65,7 +65,7 @@ RUN if [ "$SKIP_FROZEN_LOCK" = "1" ]; then \
         exit 1; \
       }; \
     fi
-RUN pnpm --filter @workspace/api-server exec tsx --test test/optionAccounting.test.ts test/browserAccess.test.ts
+RUN pnpm --filter @workspace/api-server exec tsx --test test/optionAccounting.test.ts test/browserAccess.test.ts test/publicMarket.test.ts
 RUN bash artifacts/api-server/test/replay.sh
 RUN pnpm run typecheck:libs && pnpm --filter @workspace/api-server run typecheck
 RUN pnpm --filter @workspace/api-server run build

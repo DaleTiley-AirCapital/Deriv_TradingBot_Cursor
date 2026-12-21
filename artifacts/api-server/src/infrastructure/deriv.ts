@@ -3,8 +3,8 @@ import WebSocket from "ws";
 import { db, ticksTable, candlesTable, spikeEventsTable, platformStateTable } from "@workspace/db";
 import { eq, and, count, sql } from "drizzle-orm";
 import { createDecipheriv, scryptSync } from "crypto";
-import { recordTick, validateActiveSymbols, isSymbolValid, markSymbolError, markSymbolSubscribed, startWatchdog, getAllSymbolStatuses, getApiSymbol, isSymbolStreamingDisabled } from "./symbolValidator.js";
-import { enrichTimeframes } from "../core/candleEnrichment.js";
+import { recordTick, validateActiveSymbols, markSymbolError, getAllSymbolStatuses, getApiSymbol, isSymbolStreamingDisabled, enableSymbolStreaming, disableSymbolStreaming } from "./symbolValidator.js";
+import { closedBars, parseMarketTick, publicRequest, PUBLIC_MARKET_URL } from "./publicMarket.js";
 
 const DERIV_WS_URL = "wss://ws.derivws.com/websockets/v3?app_id=1089";
 
@@ -211,18 +211,21 @@ async function updateOpenCandles(symbol: string, quote: number, epochTs: number)
 
 class DerivClient {
   private ws: WebSocket | null = null;
-  private apiToken: string;
+  private apiToken: string | null;
+  private connecting: Promise<void> | null = null;
   private _authorized = false;
   get isAuthorized(): boolean { return this._authorized; }
-  private streaming = false;
-  private subscribedSymbols: Set<string> = new Set();
-  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  private pendingRequests: Map<string, (data: unknown) => void> = new Map();
+  private desired = new Set<string>();
+  private subscriptions = new Map<string, string>();
+  private maintenance: ReturnType<typeof setInterval> | null = null;
+  private queue = Promise.resolve();
+  private lastMinute = new Map<string, number>();
+  private pendingRequests = new Map<string, { resolve: (data: unknown) => void; reject: (error: Error) => void }>();
   private reqId = 1;
   private latestQuotes: Map<string, number> = new Map();
   public apiToConfiguredMap: Map<string, string> = new Map();
 
-  constructor(apiToken: string) {
+  constructor(apiToken: string | null) {
     this.apiToken = apiToken;
   }
 
@@ -231,73 +234,52 @@ class DerivClient {
   }
 
   connect(): Promise<void> {
-    return new Promise((resolve, reject) => {
-      if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
-        resolve();
-        return;
-      }
-
-      console.log("[Deriv] Connecting to Deriv WebSocket API...");
-      this.ws = new WebSocket(DERIV_WS_URL, { handshakeTimeout: 12000 });
-
-      this.ws.on("open", async () => {
-        console.log("[Deriv] Connected. Authorizing...");
-        try {
-          await this.authorize();
-          resolve();
-        } catch (err) {
-          reject(err);
-        }
+    if (this.connecting) return this.connecting;
+    if (this.ws?.readyState === WebSocket.OPEN && (this.apiToken === null || this._authorized)) {
+      return Promise.resolve();
+    }
+    const market = this.apiToken === null;
+    this.connecting = new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(market ? PUBLIC_MARKET_URL : DERIV_WS_URL, { handshakeTimeout: 12000 });
+      this.ws = ws;
+      ws.on("open", () => {
+        if (market) { resolve(); return; }
+        this.authorize().then(resolve, err => { ws.terminate(); reject(err); });
       });
-
-      this.ws.on("message", (raw: Buffer) => {
-        try {
-          const data = JSON.parse(raw.toString());
-          this.handleMessage(data);
-        } catch {
-          // ignore parse errors
-        }
+      ws.on("message", raw => {
+        if (this.ws !== ws) return;
+        try { this.handleMessage(JSON.parse(raw.toString())); }
+        catch { console.warn("[Deriv] Invalid socket message"); }
       });
-
-      this.ws.on("error", (err) => {
+      ws.on("error", err => {
         reject(err);
-        console.error("[Deriv] WebSocket error:", err.message);
+        console.warn(market ? "[Market] Socket error" : "[Deriv] Account socket error", err.message);
       });
-
-      this.ws.on("close", (code, reason) => {
-        console.log(`[Deriv] Connection closed (${code}: ${reason}). Reconnecting in 5s...`);
-        reject(new Error("Broker disconnected"));
+      ws.on("close", () => {
+        const reason = new Error("Deriv disconnected");
+        reject(reason);
+        if (this.ws !== ws) return;
+        this.ws = null;
         this._authorized = false;
         this.authData = null;
-        this.ws = null;
-        if (this.streaming) {
-          this.reconnectTimer = setTimeout(() => this.reconnect(), 5000);
-        }
+        for (const request of this.pendingRequests.values()) request.reject(reason);
+        for (const symbol of this.subscriptions.keys()) markSymbolError(symbol, "Disconnected, retrying");
+        this.subscriptions.clear();
+        this.latestQuotes.clear();
+        this.lastMinute.clear();
       });
-    });
+    }).finally(() => { this.connecting = null; });
+    return this.connecting;
   }
 
-  private configuredToApiSymbol(configured: string): string {
-    for (const [api, cfg] of this.apiToConfiguredMap.entries()) {
-      if (cfg === configured) return api;
-    }
-    return getApiSymbol(configured);
-  }
-
-  private async reconnect() {
-    try {
-      await this.connect();
-      for (const symbol of this.subscribedSymbols) {
-        const apiSymbol = this.configuredToApiSymbol(symbol);
-        await this.subscribeToTicks(apiSymbol);
-      }
-    } catch (err) {
-      console.error("[Deriv] Reconnect failed:", err);
-      this.reconnectTimer = setTimeout(() => this.reconnect(), 10000);
-    }
+  async marketRequest(payload: object): Promise<Record<string, unknown>> {
+    if (this.apiToken !== null || !publicRequest(payload)) throw new Error("Expected a public data request");
+    await this.connect();
+    return await this.send(payload) as Record<string, unknown>;
   }
 
   private send(payload: object): Promise<unknown> {
+    if (this.apiToken === null && !publicRequest(payload)) return Promise.reject(new Error("Public data only"));
     // Railway research instances can collect quotes but must never change a broker position.
     if ((!allowed("demo") || !this._authorized || String(this.authData?.is_virtual) !== "1") &&
         ["buy", "buy_contract_for_multiple_accounts", "sell", "sell_contract_for_multiple_accounts",
@@ -312,38 +294,39 @@ class DerivClient {
 
       const reqId = this.nextReqId();
       const message = { ...payload, req_id: reqId };
-      this.pendingRequests.set(String(reqId), resolve);
-
-      this.ws.send(JSON.stringify(message), (err) => {
-        if (err) {
-          this.pendingRequests.delete(String(reqId));
-          reject(err);
-        }
+      const key = String(reqId);
+      const done = () => { clearTimeout(timer); this.pendingRequests.delete(key); };
+      const timer = setTimeout(() => {
+        done();
+        reject(new Error("Deriv request timed out"));
+      }, this.apiToken === null ? 12000 : 30000);
+      this.pendingRequests.set(key, {
+        resolve: data => { done(); resolve(data); },
+        reject: err => { done(); reject(err); },
       });
-
-      setTimeout(() => {
-        if (this.pendingRequests.has(String(reqId))) {
-          this.pendingRequests.delete(String(reqId));
-          reject(new Error(`Request ${reqId} timed out`));
-        }
-      }, 30000);
+      this.ws.send(JSON.stringify(message), err => {
+        if (err) { done(); reject(err); }
+      });
     });
   }
 
   private handleMessage(data: Record<string, unknown>) {
-    const reqId = data.req_id as string | undefined;
-
-    if (reqId && this.pendingRequests.has(String(reqId))) {
-      const resolve = this.pendingRequests.get(String(reqId))!;
-      this.pendingRequests.delete(String(reqId));
-      resolve(data);
+    const pending = this.pendingRequests.get(String(data.req_id));
+    if (pending) {
+      pending.resolve(data);
+      return; // First tick is checked and persisted by subscribe().
     }
-
-    if (data.msg_type === "tick" && data.tick) {
-      const tick = data.tick as DerivTick;
-      const configuredName = this.apiToConfiguredMap.get(tick.symbol) || tick.symbol;
-      this.latestQuotes.set(configuredName, tick.quote);
-      this.processTick(tick).catch(console.error);
+    if (this.apiToken !== null || !data.tick) return;
+    const id = (data.subscription as { id?: string } | undefined)?.id;
+    if (!id) return;
+    for (const [symbol, sub] of this.subscriptions) {
+      if (id !== sub || !this.desired.has(symbol)) continue;
+      const tick = parseMarketTick(data, getApiSymbol(symbol));
+      this.processTick(tick).catch(err => {
+        markSymbolError(symbol, "Tick storage failed");
+        console.error("[Market] Tick storage failed", symbol, err instanceof Error ? err.message : "DB error");
+      });
+      break;
     }
   }
 
@@ -353,43 +336,38 @@ class DerivClient {
     const { epoch, quote } = tick;
     if (isSymbolStreamingDisabled(configuredSymbol)) return;
 
-    recordTick(configuredSymbol, quote, epoch);
-
     await db.insert(ticksTable).values({
       symbol: configuredSymbol,
       epochTs: epoch,
       quote,
     }).onConflictDoNothing();
 
+    if (isSymbolStreamingDisabled(configuredSymbol)) return;
+    recordTick(configuredSymbol, quote, epoch);
+    this.latestQuotes.set(configuredSymbol, quote);
     await detectAndStoreSpike(configuredSymbol, quote, epoch);
   }
 
-  /**
-   * Canonical live-candle sync:
-   * pulls the latest closed 1m candles from Deriv API and upserts them as
-   * source='live_api' (never tick-derived).
-   */
+  // Fetch completed broker bars even with the trading scheduler paused.
   async syncLatestClosed1mFromApi(configuredSymbol: string, count = 4): Promise<number> {
+    return this.syncClosedBars(configuredSymbol, 60, count);
+  }
+
+  private async syncClosedBars(configuredSymbol: string, seconds: number, count: number) {
     if (isSymbolStreamingDisabled(configuredSymbol)) return 0;
-    if (!this._authorized) throw new Error("Not authorized");
-
-    let apiSymbol = getApiSymbol(configuredSymbol);
-    if (apiSymbol === configuredSymbol) {
-      const validatedMap = await validateActiveSymbols(true);
-      apiSymbol = validatedMap.get(configuredSymbol)?.apiSymbol ?? configuredSymbol;
-    }
-    const candles = await this.getCandleHistoryWithEnd(apiSymbol, 60, Math.max(2, count), undefined, true);
-    if (!candles || candles.length === 0) return 0;
-
-    const nowEpoch = Math.floor(Date.now() / 1000);
-    const closed = candles.filter((c) => Number.isFinite(c.epoch) && (c.epoch + 60) <= nowEpoch);
-    if (closed.length === 0) return 0;
-
+    const apiSymbol = (await validateActiveSymbols()).get(configuredSymbol)?.apiSymbol;
+    if (!apiSymbol) throw new Error("Unknown symbol " + configuredSymbol);
+    const result = await this.marketRequest({
+      ticks_history: apiSymbol, style: "candles", granularity: seconds, count, end: "latest",
+    });
+    const closed = closedBars(result.candles, seconds, Math.floor(Date.now() / 1000));
+    if (closed.length === 0) throw new Error("No completed bars for " + apiSymbol);
+    if (isSymbolStreamingDisabled(configuredSymbol)) return 0;
     const values = closed.map((c) => ({
       symbol: configuredSymbol,
-      timeframe: "1m",
+      timeframe: seconds === 60 ? "1m" : "5m",
       openTs: c.epoch,
-      closeTs: c.epoch + 60,
+      closeTs: c.epoch + seconds,
       open: c.open,
       high: c.high,
       low: c.low,
@@ -413,12 +391,6 @@ class DerivClient {
       },
     });
 
-    const firstOpenTs = Math.min(...closed.map((c) => c.epoch));
-    const lastCloseTs = Math.max(...closed.map((c) => c.epoch + 60));
-    await enrichTimeframes(configuredSymbol, firstOpenTs, lastCloseTs).catch(() => {
-      // non-fatal; scanner can still run on 1m
-    });
-
     return values.length;
   }
 
@@ -433,31 +405,6 @@ class DerivClient {
     this._authorized = true;
     this.authData = (response.authorize || null) as Record<string, unknown> | null;
     console.log("[Deriv] Authorized successfully.");
-  }
-
-  async subscribeToTicks(symbol: string): Promise<void> {
-    if (!this._authorized) throw new Error("Not authorized");
-    console.log(`[Deriv] Subscribing to ticks for ${symbol}...`);
-    await this.send({ ticks: symbol, subscribe: 1 });
-  }
-
-  async ensureSymbolStreaming(configuredSymbol: string): Promise<void> {
-    if (isSymbolStreamingDisabled(configuredSymbol)) {
-      throw new Error(`Streaming is disabled for ${configuredSymbol}`);
-    }
-    if (this.subscribedSymbols.has(configuredSymbol)) return;
-    if (getApiSymbol(configuredSymbol) === configuredSymbol) {
-      await validateActiveSymbols(true);
-    }
-    const apiSymbol = this.configuredToApiSymbol(configuredSymbol);
-    await this.subscribeToTicks(apiSymbol);
-    this.subscribedSymbols.add(configuredSymbol);
-    markSymbolSubscribed(configuredSymbol);
-  }
-
-  disableSymbolStreaming(configuredSymbol: string): void {
-    this.subscribedSymbols.delete(configuredSymbol);
-    markSymbolError(configuredSymbol, "Streaming disabled by operator");
   }
 
   async getTickHistory(symbol: string, count = 5000): Promise<DerivTickHistory | null> {
@@ -792,120 +739,164 @@ class DerivClient {
     return { ticks: storedTicks, candles: storedCandles };
   }
 
-  async startStreaming(symbols: string[]): Promise<void> {
-    this.streaming = true;
-    await this.connect();
-
-    let validatedMap: Map<string, { apiSymbol: string; displayName: string; marketType: string }>;
+  private async subscribe(symbol: string) {
+    if (this.subscriptions.has(symbol)) return;
+    const api = (await validateActiveSymbols()).get(symbol)?.apiSymbol;
+    if (!api) throw new Error("No active Deriv market found for " + symbol);
+    const response = await this.marketRequest({ ticks: api, subscribe: 1 });
+    const id = (response.subscription as {id?: string} | undefined)?.id;
     try {
-      validatedMap = await validateActiveSymbols(true);
-    } catch (err) {
-      console.warn("[Deriv] Symbol validation failed, subscribing to all configured symbols:", err instanceof Error ? err.message : err);
-      validatedMap = new Map(symbols.map(s => [s, { apiSymbol: s, displayName: s, marketType: "unknown" }]));
+      const tick = parseMarketTick(response, api);
+      if (!id || this.ws?.readyState !== WebSocket.OPEN) throw new Error("Missing subscription for " + symbol);
+      this.apiToConfiguredMap.set(api, symbol);
+      await this.processTick(tick);
+      if (this.ws?.readyState !== WebSocket.OPEN) throw new Error("Deriv disconnected");
+      this.subscriptions.set(symbol, id);
+      console.log("[Market] First tick stored", symbol, api, tick.epoch);
+    } catch (error) {
+      if (id) await this.forget(id);
+      throw error;
     }
-
-    const validSymbols: string[] = [];
-    const invalidSymbols: string[] = [];
-
-    for (const symbol of symbols) {
-      if (validatedMap.has(symbol)) {
-        validSymbols.push(symbol);
-      } else {
-        invalidSymbols.push(symbol);
-        markSymbolError(symbol, "Not found in Deriv active symbols — excluded from streaming");
-        console.warn(`[Deriv] ⚠ SYMBOL INVALID: ${symbol} — not found in active symbols. Skipping subscription.`);
-      }
-    }
-
-    if (invalidSymbols.length > 0) {
-      console.warn(`[Deriv] ━━━ INVALID SYMBOLS ━━━`);
-      for (const s of invalidSymbols) {
-        console.warn(`[Deriv]   ✗ ${s} — will NOT stream`);
-      }
-      console.warn(`[Deriv] ━━━━━━━━━━━━━━━━━━━━━━━`);
-    }
-
-    this.apiToConfiguredMap.clear();
-    const apiSymbolsSeen = new Map<string, string>();
-
-    for (const symbol of validSymbols) {
-      try {
-        if (isSymbolStreamingDisabled(symbol)) {
-          console.log(`[Deriv] Skipping ${symbol} — streaming disabled`);
-          continue;
-        }
-        if (this.subscribedSymbols.has(symbol)) {
-          console.log(`[Deriv] Skipping ${symbol} — already subscribed (duplicate guard)`);
-          continue;
-        }
-        const info = validatedMap.get(symbol);
-        const apiSymbol = info?.apiSymbol || symbol;
-        if (apiSymbol !== symbol) {
-          const existing = apiSymbolsSeen.get(apiSymbol);
-          if (existing) {
-            markSymbolError(symbol, `API symbol collision: ${apiSymbol} already mapped to ${existing}`);
-            console.error(`[Deriv] API symbol collision: ${apiSymbol} mapped to both ${existing} and ${symbol}. Skipping ${symbol}.`);
-            continue;
-          }
-          this.apiToConfiguredMap.set(apiSymbol, symbol);
-          console.log(`[Deriv] Symbol mapping: ${symbol} → ${apiSymbol} (will subscribe as ${apiSymbol})`);
-        }
-        apiSymbolsSeen.set(apiSymbol, symbol);
-        await this.subscribeToTicks(apiSymbol);
-        this.subscribedSymbols.add(symbol);
-        markSymbolSubscribed(symbol);
-      } catch (err) {
-        markSymbolError(symbol, `Subscribe failed: ${err instanceof Error ? err.message : String(err)}`);
-        console.error(`[Deriv] Failed to subscribe to ${symbol}:`, err instanceof Error ? err.message : err);
-      }
-    }
-
-    const self = this;
-    startWatchdog(async (symbol: string) => {
-      if (self._authorized && self.ws && self.ws.readyState === WebSocket.OPEN) {
-        if (isSymbolStreamingDisabled(symbol)) {
-          console.log(`[Deriv] Watchdog skipping ${symbol} — streaming disabled`);
-          return;
-        }
-        const apiSymbol = self.configuredToApiSymbol(symbol);
-        await self.subscribeToTicks(apiSymbol);
-        self.subscribedSymbols.add(symbol);
-        markSymbolSubscribed(symbol);
-      }
-    });
-
-    await db.insert(platformStateTable).values({ key: "streaming", value: "true" })
-      .onConflictDoUpdate({ target: platformStateTable.key, set: { value: "true", updatedAt: new Date() } });
-    await db.insert(platformStateTable).values({ key: "streaming_symbols", value: validSymbols.join(",") })
-      .onConflictDoUpdate({ target: platformStateTable.key, set: { value: validSymbols.join(","), updatedAt: new Date() } });
-    await db.insert(platformStateTable).values({ key: "invalid_symbols", value: invalidSymbols.join(",") })
-      .onConflictDoUpdate({ target: platformStateTable.key, set: { value: invalidSymbols.join(","), updatedAt: new Date() } });
-    await db.insert(platformStateTable).values({ key: "last_sync_at", value: new Date().toISOString() })
-      .onConflictDoUpdate({ target: platformStateTable.key, set: { value: new Date().toISOString(), updatedAt: new Date() } });
   }
 
-  async stopStreaming(): Promise<void> {
-    this.streaming = false;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
-    if (this.ws) {
-      this.ws.close();
-      this.ws = null;
-    }
-    this.subscribedSymbols.clear();
-    this._authorized = false;
-    await db.insert(platformStateTable).values({ key: "streaming", value: "false" })
-      .onConflictDoUpdate({ target: platformStateTable.key, set: { value: "false", updatedAt: new Date() } });
+  private async forget(id: string) {
+    if (this.ws?.readyState !== WebSocket.OPEN) return;
+    try {
+      const result = await this.send({ forget: id }) as {error?: unknown};
+      if (result.error) this.ws?.terminate();
+    } catch { this.ws?.terminate(); }
+  }
+
+  private async unsubscribe(symbol: string) {
+    const id = this.subscriptions.get(symbol);
+    this.subscriptions.delete(symbol);
+    this.latestQuotes.delete(symbol);
+    this.lastMinute.delete(symbol);
+    markSymbolError(symbol, "");
+    if (id) await this.forget(id);
+  }
+
+  private serialize(work: () => Promise<void>) {
+    const result = this.queue.then(work);
+    this.queue = result.catch(() => {});
+    return result;
+  }
+
+  private async saveSelection(changes: string[], enabled: boolean) {
+    const values = [
+      { key: "streaming", value: String(this.desired.size > 0) },
+      { key: "streaming_symbols", value: [...this.desired].join(",") },
+      ...changes.map(symbol => ({ key: "streaming_disabled_" + symbol, value: String(!enabled) })),
+    ];
+    await db.insert(platformStateTable).values(values).onConflictDoUpdate({
+      target: platformStateTable.key, set: { value: sql`excluded.value`, updatedAt: new Date() },
+    });
+  }
+
+  private runMaintenance() {
+    if (this.maintenance || !this.desired.size) return;
+    let busy = false;
+    const cycle = async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        await this.serialize(async () => {
+          if (!this.desired.size) return;
+          await this.connect();
+          const healthy = new Set(this.getSubscribedSymbols());
+          for (const symbol of this.desired) {
+            if (healthy.has(symbol)) continue;
+            try {
+              await this.unsubscribe(symbol);
+              await this.subscribe(symbol);
+            } catch (err) {
+              markSymbolError(symbol, err instanceof Error ? err.message : "Subscription failed");
+            }
+          }
+        });
+        const minute = Math.floor((Date.now() - 4000) / 60000);
+        let updated = false;
+        for (const symbol of this.getSubscribedSymbols()) {
+          const last = this.lastMinute.get(symbol);
+          if (last === minute) continue;
+          try {
+            await this.syncClosedBars(symbol, 60, 6);
+            if (last === undefined || Math.floor(last / 5) !== Math.floor(minute / 5)) {
+              await this.syncClosedBars(symbol, 300, 3);
+            }
+            if (this.desired.has(symbol)) this.lastMinute.set(symbol, minute);
+            updated = true;
+          } catch (err) {
+            console.warn("[Market] Candle sync", symbol, err instanceof Error ? err.message : "failed");
+          }
+        }
+        if (updated) {
+          await db.insert(platformStateTable).values({ key: "last_sync_at", value: new Date().toISOString() })
+            .onConflictDoUpdate({ target: platformStateTable.key, set: { value: sql`excluded.value`, updatedAt: new Date() } });
+        }
+      } catch (err) {
+        console.warn("[Market] Retrying feed", err instanceof Error ? err.message : "failed");
+      } finally { busy = false; }
+    };
+    this.maintenance = setInterval(cycle, 10000);
+    void cycle();
+  }
+
+  startStreaming(symbols: string[], restore = false) {
+    return this.serialize(async () => {
+      if (this.apiToken !== null) throw new Error("Use the public feed for streaming");
+      const failures: string[] = [];
+      const added: string[] = [];
+      for (const symbol of new Set(symbols)) {
+        if (!ALL_SYMBOLS.includes(symbol)) throw new Error("Unknown symbol");
+        const disabled = isSymbolStreamingDisabled(symbol);
+        if (restore && disabled) continue;
+        if (restore) this.desired.add(symbol);
+        enableSymbolStreaming(symbol);
+        try {
+          await this.subscribe(symbol);
+          this.desired.add(symbol);
+          added.push(symbol);
+        } catch (err) {
+          if (disabled) disableSymbolStreaming(symbol);
+          const reason = err instanceof Error ? err.message : "Subscription failed";
+          markSymbolError(symbol, reason);
+          failures.push(symbol + " — " + reason);
+          if (this.ws?.readyState !== WebSocket.OPEN && !restore) break;
+        }
+      }
+      this.runMaintenance();
+      if (!restore && added.length) await this.saveSelection(added, true);
+      if (failures.length) throw new Error(failures.join(", "));
+    });
+  }
+
+  pauseStreaming(symbol?: string) {
+    return this.serialize(async () => {
+      for (const s of symbol ? [symbol] : [...this.desired]) {
+        this.desired.delete(s);
+        if (symbol) disableSymbolStreaming(s);
+        await this.unsubscribe(s);
+      }
+      if (!this.desired.size && this.maintenance) {
+        clearInterval(this.maintenance);
+        this.maintenance = null;
+      }
+      await this.saveSelection(symbol ? [symbol] : [], false);
+    });
+  }
+
+  disconnect() {
+    this.ws?.close();
   }
 
   isStreaming(): boolean {
-    return this.streaming;
+    return this.getSubscribedSymbols().length > 0;
   }
 
   getSubscribedSymbols(): string[] {
-    return Array.from(this.subscribedSymbols);
+    if (this.ws?.readyState !== WebSocket.OPEN) return [];
+    return getAllSymbolStatuses().filter(s => this.subscriptions.has(s.symbol) && s.streaming).map(s => s.symbol);
   }
 }
 
@@ -968,14 +959,14 @@ export async function getDerivClientWithDbToken(): Promise<DerivClient> {
     }
     if (!derivClient || lastToken !== fallbackToken) {
       if (derivClient) {
-        derivClient.stopStreaming();
+        derivClient.disconnect();
       }
       derivClient = new DerivClient(fallbackToken);
       lastToken = fallbackToken;
     }
   } else if (!derivClient || lastToken !== token) {
     if (derivClient) {
-      derivClient.stopStreaming();
+      derivClient.disconnect();
     }
     derivClient = new DerivClient(token);
     lastToken = token;
@@ -986,8 +977,13 @@ export async function getDerivClientWithDbToken(): Promise<DerivClient> {
   return derivClient;
 }
 
+let publicClient: DerivClient | undefined;
+export function getMarketDataClient(): DerivClient {
+  return publicClient ??= new DerivClient(null);
+}
+
 export async function syncLatestCanonical1mForSymbol(symbol: string): Promise<number> {
-  const client = await getDerivClientWithDbToken();
+  const client = getMarketDataClient();
   return client.syncLatestClosed1mFromApi(symbol);
 }
 
@@ -1000,7 +996,7 @@ export async function getDerivClientForMode(mode: TradingMode): Promise<DerivCli
   if (mode === "demo") {
     if (!derivClientDemo || lastTokenDemo !== token) {
       if (derivClientDemo) {
-        derivClientDemo.stopStreaming();
+        derivClientDemo.disconnect();
       }
       derivClientDemo = new DerivClient(token);
       lastTokenDemo = token;
@@ -1013,7 +1009,7 @@ export async function getDerivClientForMode(mode: TradingMode): Promise<DerivCli
   } else {
     if (!derivClientReal || lastTokenReal !== token) {
       if (derivClientReal) {
-        derivClientReal.stopStreaming();
+        derivClientReal.disconnect();
       }
       derivClientReal = new DerivClient(token);
       lastTokenReal = token;

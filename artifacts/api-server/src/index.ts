@@ -2,9 +2,9 @@ import { sql } from "drizzle-orm";
 import { db, platformStateTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import app from "./app.js";
-import { getDerivClientWithDbToken, getEnabledSymbols, ACTIVE_TRADING_SYMBOLS } from "./infrastructure/deriv.js";
+import { getMarketDataClient, ALL_SYMBOLS, ACTIVE_TRADING_SYMBOLS } from "./infrastructure/deriv.js";
 import { startScheduler } from "./infrastructure/scheduler.js";
-import { validateActiveSymbols } from "./infrastructure/symbolValidator.js";
+import { initStreamingStateFromDb } from "./infrastructure/symbolValidator.js";
 import { loadLiveBehaviorEvents } from "./core/backtest/behaviorDb.js";
 
 const rawPort = process.env["PORT"];
@@ -813,27 +813,12 @@ async function autoStartStreaming(): Promise<void> {
   try {
     await autoConfigureAI();
 
-    const setupRow = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "initial_setup_complete")).limit(1);
-    const setupDone = setupRow.length > 0 && setupRow[0].value === "true";
-    if (!setupDone) {
-      console.log("[AutoStart] Initial setup not complete — skipping auto-start. Run setup wizard first.");
-      return;
-    }
-
-    const rows = await db.select().from(platformStateTable).where(eq(platformStateTable.key, "streaming"));
-    const explicitlyStopped = rows.length > 0 && rows[0].value === "false";
-    if (explicitlyStopped) {
-      console.log("[AutoStart] Streaming explicitly stopped — skipping auto-start. Use UI to start.");
-      return;
-    }
-    const enabledSymbols = await getEnabledSymbols();
-    const validSymbols = enabledSymbols.filter(s => ACTIVE_TRADING_SYMBOLS.includes(s));
-    if (validSymbols.length === 0) {
-      console.log("[AutoStart] No valid symbols to stream");
-      return;
-    }
-    const client = await getDerivClientWithDbToken();
-    await client.startStreaming(validSymbols);
+    const rows = await db.select().from(platformStateTable);
+    const state = new Map(rows.map(row => [row.key, row.value]));
+    if (state.get("streaming") !== "true") return;
+    const validSymbols = (state.get("streaming_symbols") || "").split(",").filter(s => ALL_SYMBOLS.includes(s));
+    if (!validSymbols.length) return;
+    await getMarketDataClient().startStreaming(validSymbols, true);
     console.log(`[AutoStart] Streaming started for ${validSymbols.length} symbols`);
   } catch (err) {
     console.warn("[AutoStart] Could not auto-start streaming:", err instanceof Error ? err.message : err);
@@ -841,6 +826,7 @@ async function autoStartStreaming(): Promise<void> {
 }
 
 initDb()
+  .then(initStreamingStateFromDb)
   .then(() => {
     app.listen(port, () => {
       console.log("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");

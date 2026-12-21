@@ -2,11 +2,8 @@ import { Router, type IRouter } from "express";
 import {
   getAllSymbolStatuses,
   validateActiveSymbols,
-  enableSymbolStreaming,
-  disableSymbolStreaming,
   isSymbolStreamingDisabled,
   getDisabledSymbols,
-  initStreamingStateFromDb,
 } from "../infrastructure/symbolValidator.js";
 import {
   getIntegrityReport,
@@ -16,16 +13,12 @@ import {
 } from "../core/dataIntegrity.js";
 import { getEnrichmentStatus } from "../core/candleEnrichment.js";
 import { ALL_SYMBOLS } from "../infrastructure/deriv.js";
-import { getDerivClientWithDbToken } from "../infrastructure/deriv.js";
+import { getMarketDataClient } from "../infrastructure/deriv.js";
 import { db, platformStateTable } from "@workspace/db";
 import { candlesTable } from "@workspace/db";
 import { inArray, and, gte, count, min, max, sql } from "drizzle-orm";
 import { getWatchedCandidates } from "../core/candidateLifecycle.js";
 import { runNativeScoreCalibration } from "../core/calibrationRunner.js";
-
-initStreamingStateFromDb().catch(err =>
-  console.warn("[Diagnostics] initStreamingStateFromDb failed:", err instanceof Error ? err.message : err)
-);
 
 const router: IRouter = Router();
 
@@ -72,10 +65,7 @@ router.post("/diagnostics/symbols/revalidate", async (_req, res) => {
  * Enable or disable live streaming for a specific symbol.
  * Body: { enabled: boolean }
  *
- * This does NOT disconnect an already-open WebSocket subscription immediately.
- * It marks the symbol as disabled so the watchdog skips it and future
- * subscription cycles omit it. For active trading symbols this prevents
- * live tick ingestion without a full server restart.
+ * Route through the same verified public subscriptions as bulk start.
  */
 router.post("/diagnostics/symbols/:symbol/streaming", async (req, res) => {
   try {
@@ -87,27 +77,13 @@ router.post("/diagnostics/symbols/:symbol/streaming", async (req, res) => {
       return;
     }
 
-    if (enabled) {
-      enableSymbolStreaming(symbol);
-      const client = await getDerivClientWithDbToken();
-      await client.ensureSymbolStreaming(symbol);
-      await db.insert(platformStateTable).values({ key: "streaming", value: "true" })
-        .onConflictDoUpdate({ target: platformStateTable.key, set: { value: "true", updatedAt: new Date() } });
-      await db.insert(platformStateTable).values({ key: "last_sync_at", value: new Date().toISOString() })
-        .onConflictDoUpdate({ target: platformStateTable.key, set: { value: new Date().toISOString(), updatedAt: new Date() } });
-    } else {
-      disableSymbolStreaming(symbol);
-      try {
-        const client = await getDerivClientWithDbToken();
-        client.disableSymbolStreaming(symbol);
-      } catch {
-        // if no client, persisted disabled state still takes effect
-      }
+    if (!ALL_SYMBOLS.includes(symbol)) {
+      res.status(400).json({ error: "Unknown symbol" });
+      return;
     }
-
-    const dbKey = `streaming_disabled_${symbol}`;
-    await db.insert(platformStateTable).values({ key: dbKey, value: enabled ? "false" : "true" })
-      .onConflictDoUpdate({ target: platformStateTable.key, set: { value: enabled ? "false" : "true", updatedAt: new Date() } });
+    const client = getMarketDataClient();
+    if (enabled) await client.startStreaming([symbol]);
+    else await client.pauseStreaming(symbol);
 
     const disabled = isSymbolStreamingDisabled(symbol);
     res.json({
