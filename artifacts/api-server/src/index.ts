@@ -813,6 +813,34 @@ async function autoStartStreaming(): Promise<void> {
   try {
     await autoConfigureAI();
 
+    // Apply an operator request once. Pausing a feed in Data always survives restarts.
+    const request = process.env["DERIV_RESEARCH_STREAM_REQUEST"]?.trim();
+    if (request && /^[a-z0-9_-]{1,64}$/i.test(request) && process.env["DERIV_RESEARCH_ONLY"] === "true") {
+      await db.transaction(async tx => {
+        const saved = await tx.select().from(platformStateTable);
+        const current = new Map(saved.map(r => [r.key, r.value]));
+        if (current.get("research_feed_request") === request) return;
+        if (current.get("kill_switch") !== "true" ||
+            ["paper", "demo", "real"].some(m => current.get(m + "_mode_active") === "true")) {
+          console.warn("[Market] Skipping research request while trading controls are active");
+          return;
+        }
+        const selection = new Set(ACTIVE_TRADING_SYMBOLS);
+        if (current.get("streaming") === "true") {
+          for (const symbol of (current.get("streaming_symbols") ?? "").split(",")) {
+            if (ALL_SYMBOLS.includes(symbol) && current.get("streaming_disabled_" + symbol) !== "true") selection.add(symbol);
+          }
+        }
+        await tx.insert(platformStateTable).values([
+          {key: "research_feed_request", value: request},
+          {key: "streaming", value: "true"},
+          {key: "streaming_symbols", value: [...selection].join(",")},
+          ...ACTIVE_TRADING_SYMBOLS.map(s => ({key: "streaming_disabled_" + s, value: "false"})),
+        ]).onConflictDoUpdate({target: platformStateTable.key, set: {value: sql`excluded.value`, updatedAt: new Date()}});
+        console.log("[Market] Research feeds requested with kill switch engaged and all order modes off");
+      });
+      await initStreamingStateFromDb();
+    }
     const rows = await db.select().from(platformStateTable);
     const state = new Map(rows.map(row => [row.key, row.value]));
     if (state.get("streaming") !== "true") return;

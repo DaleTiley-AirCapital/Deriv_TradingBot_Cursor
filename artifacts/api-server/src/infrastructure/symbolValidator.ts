@@ -75,6 +75,7 @@ const disabledSymbols = new Set<string>();
 export async function initStreamingStateFromDb(): Promise<void> {
   try {
     const rows = await db.select().from(platformStateTable);
+    disabledSymbols.clear();
     for (const row of rows) {
       if (row.key.startsWith("streaming_disabled_") && row.value === "true") {
         const symbol = row.key.slice("streaming_disabled_".length);

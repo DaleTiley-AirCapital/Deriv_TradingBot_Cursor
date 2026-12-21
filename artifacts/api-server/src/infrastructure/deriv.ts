@@ -220,6 +220,7 @@ class DerivClient {
   private maintenance: ReturnType<typeof setInterval> | null = null;
   private queue = Promise.resolve();
   private lastMinute = new Map<string, number>();
+  private nextHealthLog = 0;
   private pendingRequests = new Map<string, { resolve: (data: unknown) => void; reject: (error: Error) => void }>();
   private reqId = 1;
   private latestQuotes: Map<string, number> = new Map();
@@ -829,6 +830,18 @@ class DerivClient {
           } catch (err) {
             console.warn("[Market] Candle sync", symbol, err instanceof Error ? err.message : "failed");
           }
+        }
+        if (Date.now() >= this.nextHealthLog && this.desired.size) {
+          this.nextHealthLog = Date.now() + (this.nextHealthLog ? 300000 : 30000);
+          const stats = await db.execute(sql`
+            SELECT s.symbol,
+              (SELECT max(epoch_ts) FROM ticks WHERE symbol = s.symbol) AS latest_tick,
+              (SELECT count(*) FROM ticks WHERE symbol = s.symbol AND epoch_ts >= extract(epoch FROM now()) - 60) AS ticks_60s,
+              (SELECT max(close_ts) FROM candles WHERE symbol = s.symbol AND timeframe = '1m' AND source = 'live_api' AND open_ts > extract(epoch FROM now()) - 600) AS closed_1m,
+              (SELECT max(close_ts) FROM candles WHERE symbol = s.symbol AND timeframe = '5m' AND source = 'live_api' AND open_ts > extract(epoch FROM now()) - 1200) AS closed_5m
+            FROM unnest(ARRAY[${sql.join([...this.desired].map(s => sql`${s}`), sql`, `)}]::text[]) AS s(symbol)
+          `);
+          console.log("[Market] Stored feed health", JSON.stringify(stats.rows));
         }
         if (updated) {
           await db.insert(platformStateTable).values({ key: "last_sync_at", value: new Date().toISOString() })
