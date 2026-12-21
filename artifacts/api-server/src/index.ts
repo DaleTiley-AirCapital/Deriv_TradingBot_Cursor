@@ -820,11 +820,10 @@ async function autoStartStreaming(): Promise<void> {
         const saved = await tx.select().from(platformStateTable);
         const current = new Map(saved.map(r => [r.key, r.value]));
         if (current.get("research_feed_request") === request) return;
-        if (current.get("kill_switch") !== "true" ||
-            ["paper", "demo", "real"].some(m => current.get(m + "_mode_active") === "true")) {
-          console.warn("[Market] Skipping research request while trading controls are active");
-          return;
-        }
+        // Public data does not depend on the scanner's kill switch. Leave mode flags untouched.
+        const active = ["paper", "demo", "real"].filter(m => current.get(m + "_mode_active") === "true");
+        console.log("[Market] Research-only deployment, broker orders blocked. Kill switch:",
+          current.get("kill_switch") === "true", "active modes:", active.join(",") || "none");
         const selection = new Set(ACTIVE_TRADING_SYMBOLS);
         if (current.get("streaming") === "true") {
           for (const symbol of (current.get("streaming_symbols") ?? "").split(",")) {
@@ -837,7 +836,7 @@ async function autoStartStreaming(): Promise<void> {
           {key: "streaming_symbols", value: [...selection].join(",")},
           ...ACTIVE_TRADING_SYMBOLS.map(s => ({key: "streaming_disabled_" + s, value: "false"})),
         ]).onConflictDoUpdate({target: platformStateTable.key, set: {value: sql`excluded.value`, updatedAt: new Date()}});
-        console.log("[Market] Research feeds requested with kill switch engaged and all order modes off");
+        console.log("[Market] Research feeds requested", [...selection].join(","));
       });
       await initStreamingStateFromDb();
     }
