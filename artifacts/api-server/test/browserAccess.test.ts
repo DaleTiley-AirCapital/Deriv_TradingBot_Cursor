@@ -7,6 +7,7 @@ import { browserAccess } from "../src/browserAccess.js";
 test("private API denies anonymous, forged and cross-site requests", async t => {
   process.env.RAILWAY_PROJECT_ID = "fixture";
   delete process.env.DERIV_BROWSER_SHA256;
+  delete process.env.DERIV_BROWSER_ADDITIONAL_SHA256;
   const app = express();
   app.use(browserAccess);
   app.use((_req,res)=>{res.status(204).end();});
@@ -37,4 +38,51 @@ test("private API denies anonymous, forged and cross-site requests", async t => 
   assert.equal((await fetch(base+"/api/settings",{method:"POST",headers:{cookie,origin:"https://"+host}})).status,204);
   delete process.env.DERIV_BROWSER_SHA256;
   assert.equal((await fetch(base+"/api/trades",{headers:{cookie}})).status,401);
+});
+
+test("direct app links keep the requested page through device approval", async t => {
+  process.env.RAILWAY_PROJECT_ID = "fixture";
+  delete process.env.DERIV_BROWSER_SHA256;
+  delete process.env.DERIV_BROWSER_ADDITIONAL_SHA256;
+  const app = express();
+  app.use(browserAccess);
+  app.use((_req,res) => { res.status(204).end(); });
+  const server = app.listen(0,"127.0.0.1");
+  t.after(() => {
+    server.close();
+    delete process.env.DERIV_BROWSER_SHA256;
+    delete process.env.DERIV_BROWSER_ADDITIONAL_SHA256;
+    delete process.env.RAILWAY_PROJECT_ID;
+  });
+  await once(server,"listening");
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  const base = "http://127.0.0.1:" + addr.port;
+  const first = await fetch(base + "/data?next=https://example.invalid");
+  assert.equal(first.status,401);
+  assert.match(first.headers.get("content-type")!,/text\/html/);
+  const html = await first.text();
+  assert.match(html,/href="\/data"/);
+  assert.doesNotMatch(html,/example.invalid/);
+  const cookie = first.headers.get("set-cookie")!.split(";")[0];
+  const digest = html.match(/<code>([0-9a-f]{64})<\/code>/)![1];
+  for (const path of ["/research","/data/","/settings","/"]) {
+    const page = await fetch(base + path, {headers:{cookie}});
+    assert.equal(page.status,401);
+    assert.equal(page.headers.get("set-cookie"),null);
+    assert.ok((await page.text()).includes(digest));
+  }
+  for (const path of ["/api/settings","/assets/file.js","/other","/data.json"]) {
+    const response = await fetch(base + path);
+    assert.equal(response.status,401);
+    assert.equal(response.headers.get("set-cookie"),null);
+    assert.deepEqual(await response.json(),{error:"Browser approval required"});
+  }
+  process.env.DERIV_BROWSER_SHA256 = "f".repeat(64);
+  process.env.DERIV_BROWSER_ADDITIONAL_SHA256 = digest;
+  assert.equal((await fetch(base + "/data",{headers:{cookie}})).status,204);
+  assert.equal((await fetch(base + "/data")).status,401);
+  assert.equal((await fetch(base + "/api/settings",{headers:{cookie:"__Host-deriv_device="+digest}})).status,401);
+  delete process.env.DERIV_BROWSER_ADDITIONAL_SHA256;
+  assert.equal((await fetch(base + "/data",{headers:{cookie}})).status,401);
 });

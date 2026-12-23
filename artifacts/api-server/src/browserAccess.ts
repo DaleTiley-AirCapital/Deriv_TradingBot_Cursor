@@ -1,6 +1,13 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { RequestHandler } from "express";
 
+// Only known dashboard navigations may issue a device cookie. API, asset
+// and unknown paths keep their machine-readable challenge.
+const dashboardRoutes = new Set([
+  "/", "/data", "/research", "/trades", "/decisions", "/settings",
+  "/diagnostics", "/help", "/setup", "/signals", "/v3-backend",
+]);
+
 // Approve only the fingerprint shown on the owner's own browser via Railway.
 // The corresponding browser key stays in an HTTP-only, host-bound cookie.
 export const browserAccess: RequestHandler = (req, res, next) => {
@@ -25,9 +32,11 @@ export const browserAccess: RequestHandler = (req, res, next) => {
   const valid = existing && /^[a-f0-9]{64}$/.test(existing);
   const key = valid && existing ? existing : randomBytes(32).toString("hex");
   const fingerprint = createHash("sha256").update(key).digest("hex");
-  const approved = process.env.DERIV_BROWSER_SHA256?.split(",").map(s => s.trim()) ?? [];
+  const approved = [process.env.DERIV_BROWSER_SHA256, process.env.DERIV_BROWSER_ADDITIONAL_SHA256]
+    .flatMap(value => value?.split(",").map(s => s.trim()) ?? []);
   if (valid && approved.includes(fingerprint)) return next();
-  if (req.path !== "/" || req.method !== "GET") {
+  const route = req.path.length > 1 ? req.path.replace(/\/$/, "") : req.path;
+  if (req.method !== "GET" || !dashboardRoutes.has(route)) {
     res.status(401).json({ error: "Browser approval required" });
     return;
   }
@@ -35,8 +44,20 @@ export const browserAccess: RequestHandler = (req, res, next) => {
   res.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'");
   res.status(401).type("html").send(`<!doctype html><html lang="en"><meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1"><title>Browser approval · Deriv Research</title>
-  <style>body{background:#0f1825;color:#edf6ff;font:16px/1.6 system-ui;margin:0}main{max-width:36rem;margin:12vh auto;padding:2rem}small,a{color:#59dac6}code{display:block;overflow-wrap:anywhere;color:#dce9fa;background:#182939;padding:1rem;border-radius:.5rem}p{color:#b5c4d3}</style>
+  <style>
+    *{box-sizing:border-box}body{background:#0e1120;color:#edf6ff;font:16px/1.55 system-ui;margin:0}
+    main{max-width:34rem;margin:clamp(1.25rem,12vh,8rem) auto;padding:1.5rem}
+    small{color:#59dac6;font-weight:650;letter-spacing:.1em}h1{font-size:1.65rem;line-height:1.25}
+    code{display:block;user-select:all;overflow-wrap:anywhere;color:#edf6ff;background:#192236;
+    border:1px solid #344159;padding:1rem;border-radius:.6rem;font-size:.94rem}
+    p{color:#b5c4d3}a{display:inline-block;color:#082622;background:#59dac6;border-radius:.5rem;
+    padding:.65rem 1rem;text-decoration:none;font-weight:650}a:focus-visible{outline:3px solid #fff}
+  </style>
   <main><small>DERIV RESEARCH</small><h1>Browser approval required</h1>
-  <p>This device needs approval from the Railway project owner. Only approve a fingerprint you see on your own device.</p>
-  <code>${fingerprint}</code><p>After approval, refresh this page.</p><a href="/">Check access</a></main></html>`);
+  <p>This browser needs approval before it can open the dashboard. If you own this project, copy the fingerprint below and send it in your private Codex chat to approve this browser.</p>
+  <strong>Browser fingerprint</strong>
+  <code>${fingerprint}</code>
+  <p>Only approve a fingerprint from your own browser. Never share cookies or API keys.</p>
+  <a href="${route}">Check access again</a>
+  <p>After approval, use this button to return to ${route === "/data" ? "Data" : "the app"} in the same browser.</p></main></html>`);
 };
