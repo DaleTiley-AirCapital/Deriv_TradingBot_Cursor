@@ -1,3 +1,4 @@
+import { runCalibration } from "./calibratePaper.js";
 import { repairStudyHistory } from "./studyHistory.js";
 import { backgroundPool as pool } from "@workspace/db";
 import { getEnabledRegisteredSymbols } from "../symbol-services/shared/SymbolServiceRegistry.js";
@@ -91,5 +92,6 @@ export async function research() {
   await replay();
   await repairStudyHistory();
   await inventory();
+  await runCalibration();
   report("complete",true);
 }

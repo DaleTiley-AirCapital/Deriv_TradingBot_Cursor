@@ -11,7 +11,7 @@ export async function repairStudyHistory() {
   const client=getMarketDataClient();
   const connection=await pool.connect();
   try {
-    if (!(await connection.query("select pg_try_advisory_lock(893128172) as ok")).rows[0].ok) return;
+    await connection.query("select pg_advisory_lock(893128172)");
     const jobs=[];
     for (const [symbol,wire] of Object.entries(api)){
       const {rows}=await connection.query(`
@@ -21,13 +21,14 @@ export async function repairStudyHistory() {
       const {lo,hi}=rows[0];
       if(lo && hi && lo>=1777000000 && hi<=1797858960 && hi>lo) jobs.push({lo,hi,symbol,wire,n:0});
     }
-    for (let page=0;page<90 && jobs.some(j=>j.hi>j.lo);page++){
-      for(const job of jobs){
+    await Promise.all(jobs.map(async(job,index)=>{
+      await delay(index*250);
+      for(let page=0;page<200 && job.hi>job.lo;page++){
         const {symbol,wire,lo,hi}=job;
         if(hi<=lo) continue;
         for(let retry=0;retry<4;retry++){
           try{
-            const response=await client.marketRequest({ticks_history:wire,style:"candles",granularity:60,count:5000,end:String(hi-1)});
+            const response=await client.marketRequest({ticks_history:wire,style:"candles",granularity:60,count:2000,end:String(hi-1)});
             if(response.error) throw Error("market history "+String((response.error as {code?:string}).code));
             const bars=closedBars(response.candles,60,hi)
               .filter(c=>c.epoch>=lo && c.epoch>=hi-5001*60).sort((a,b)=>a.epoch-b.epoch);
@@ -42,13 +43,13 @@ export async function repairStudyHistory() {
             break;
           }catch(err){
             console.warn("[Study] history retry",symbol,retry,err instanceof Error?err.message.slice(0,80):"unavailable");
-            if(retry===3){job.hi=lo;break;}
+            if(retry===3){console.warn("[Study] incomplete history",symbol,hi);return;}
             await delay(2000*2**retry);
           }
         }
-        await delay(400);
+        await delay(300);
       }
-    }
+    }));
     console.log("[Study] history finished",JSON.stringify(jobs));
   } finally {
     await connection.query("select pg_advisory_unlock(893128172)").catch(()=>{});
