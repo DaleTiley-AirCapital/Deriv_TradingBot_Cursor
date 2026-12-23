@@ -1,3 +1,4 @@
+import { repairStudyHistory } from "./studyHistory.js";
 import { backgroundPool as pool } from "@workspace/db";
 import { getEnabledRegisteredSymbols } from "../symbol-services/shared/SymbolServiceRegistry.js";
 
@@ -88,5 +89,7 @@ export async function research() {
   if (process.env.DERIV_RESEARCH_ONLY!=="true" || process.env.DERIV_DEMO_ORDERS!=="false" || !process.env.DERIV_REPLAY_20261223) return;
   await inventory();
   await replay();
+  await repairStudyHistory();
+  await inventory();
   report("complete",true);
 }

@@ -3,7 +3,7 @@ import { allowed } from "./optionAccounting.js";
 import { sql } from "drizzle-orm";
 import { db, tradesTable, platformStateTable, behaviorEventsTable } from "@workspace/db";
 import { eq, and, desc } from "drizzle-orm";
-import { getDerivClientForMode, getDerivClientWithDbToken, getModeCapitalKey, getModeCapitalDefault } from "../infrastructure/deriv.js";
+import { getMarketDataClient, getDerivClientForMode, getDerivClientWithDbToken, getModeCapitalKey, getModeCapitalDefault } from "../infrastructure/deriv.js";
 import type { TradingMode } from "../infrastructure/deriv.js";
 import type { AllocationDecision } from "./signalRouter.js";
 import { checkAndAutoExtract } from "./extractionEngine.js";
@@ -444,22 +444,17 @@ export async function manageOpenPositions(): Promise<void> {
     // Non-fatal — fall back to symbol defaults if platformState unavailable
   }
 
-  let fallbackClient;
-  try {
-    fallbackClient = await getDerivClientWithDbToken();
-  } catch {
-  }
+  const market = getMarketDataClient();
 
   for (const trade of openTrades) {
     try {
       const tradeMode = trade.mode as TradingMode;
       if (tradeMode !== "paper" && !allowed(tradeMode)) continue;
       const modeClient = await getDerivClientForMode(tradeMode);
-      const activeClient = modeClient || fallbackClient;
-
-      if (!activeClient) continue;
-
-      const currentPrice = activeClient.getLatestQuote(trade.symbol) ?? fallbackClient?.getLatestQuote(trade.symbol);
+      // Paper marks must follow the active public feed, including when account auth is offline.
+      const publicPrice = market.getSubscribedSymbols().includes(trade.symbol)
+        ? market.getLatestQuote(trade.symbol) : null;
+      const currentPrice = tradeMode === "paper" ? publicPrice : modeClient?.getLatestQuote(trade.symbol);
       if (!currentPrice) continue;
 
       await db.update(tradesTable)
