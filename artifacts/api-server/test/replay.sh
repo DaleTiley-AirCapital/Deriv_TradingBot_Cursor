@@ -8,3 +8,7 @@ runuser -u postgres -- "$bin/pg_ctl" -D "$cluster" -o "-F -h 127.0.0.1 -p 55439 
 trap 'runuser -u postgres -- "$bin/pg_ctl" -D "$cluster" -m immediate -w stop' EXIT
 export DATABASE_URL=postgresql://postgres@127.0.0.1:55439/postgres
 pnpm --filter @workspace/api-server exec tsx --test test/ledgerReplay.test.ts
+
+"$bin/createdb" -U postgres -h 127.0.0.1 -p 55439 multiplier_fixture
+export DATABASE_URL=postgresql://postgres@127.0.0.1:55439/multiplier_fixture
+pnpm --filter @workspace/api-server exec tsx --test test/multiplierLedger.test.ts

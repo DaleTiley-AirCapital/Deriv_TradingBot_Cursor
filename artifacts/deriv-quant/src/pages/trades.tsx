@@ -482,6 +482,58 @@ function AttributionSection({ closed }: { closed: ClosedTrade[] }) {
 
 type Tab = "open" | "closed" | "attribution";
 
+type SimStats={n:number;wins:number;net:number;mean:number|null;pf:number|null;dd:number;markedDD?:number};
+type SimTrade={symbol:string;side:number;entry:number;t:number;last:number;mark:number;pnl:number;exit?:string;fee:number;leverage:number;stop:number;target:number};
+type SimModel={symbol:string;terms:{leverage:number;fee:number};unique:number;
+  plan:{frame:number;rsi:number;edge:number;threshold:number;confirm:boolean;trend:boolean;stop:number;target:number;minutes:number;trail:boolean};
+  base:SimStats;bad:SimStats;walk:SimStats;forward:SimStats};
+type SimData={version:string;updated:string;now:number;started:number;active:boolean;scans:number;gaps:number;
+  latest:Record<string,string>;ticks:Record<string,number>;checked:Record<string,number>;pending:unknown[];
+  account:{cash:number;dd:number;positions:SimTrade[];daily:boolean;weekly:boolean;halt:boolean};
+  closed:SimStats;recent:SimTrade[];equity:number|null;models:SimModel[];history:{base:SimStats;stress:SimStats}};
+const usdSim=(n:number|null|undefined)=>n==null?"—":n.toLocaleString("en-US",{style:"currency",currency:"USD"});
+const localSim=(t:number)=>t?new Date(t*1000).toLocaleString("en-ZA",{timeZone:"Africa/Johannesburg",month:"short",day:"numeric",hour:"2-digit",minute:"2-digit"}):"—";
+function MultiplierPortfolio(){
+  const {data:d,isError}=useQuery<SimData&{waiting?:boolean}>({
+    queryKey:["api/trade/paper/portfolio"],queryFn:()=>apiFetch<SimData>("api/trade/paper/portfolio"),
+    refetchInterval:10000,retry:1
+  });
+  if(!d||d.waiting)return <p className="text-sm text-muted-foreground">{isError?"Paper portfolio unavailable":"Preparing paper portfolio…"}</p>;
+  const a=d.account;
+  const status=isError||Date.now()-Date.parse(d.updated)>45000?"Worker delayed":!d.active?"Entries paused":
+    a.halt||a.weekly||a.daily?"Risk limit reached":d.models.some(m=>d.now-d.ticks[m.symbol]>15)?"Feed delayed":"Monitoring";
+  const totals=[["Virtual equity",usdSim(d.equity)],["Realised",usdSim(d.closed.net)],["Open / closed",a.positions.length+" / "+d.closed.n],
+    ["Win rate",d.closed.n?(d.closed.wins/d.closed.n*100).toFixed(1)+"%":"—"],["Expectancy",usdSim(d.closed.mean)],["Max drawdown",usdSim(a.dd)]];
+  return <section className="min-w-0 rounded-xl border border-border bg-card p-5 space-y-4">
+    <div className="flex items-center justify-between gap-2 flex-wrap"><div>
+      <div className="text-xs font-semibold uppercase tracking-wider text-sky-400">Paper only · {status}</div>
+      <h2 className="text-lg font-semibold">Multiplier portfolio</h2></div>
+      <span className="text-xs text-muted-foreground">Started {localSim(d.started)} SAST · {d.scans} checks · {d.pending.length} pending</span></div>
+    <dl className="grid gap-3 grid-cols-2 md:grid-cols-3 xl:grid-cols-6">{totals.map(([label,val])=>
+      <div key={label}><dt className="text-xs text-muted-foreground">{label}</dt><dd className="text-lg font-medium tabular-nums">{val}</dd></div>)}</dl>
+    <p className="text-xs text-muted-foreground">Independent $10,000 simulation · $50 stake · Three positions maximum · Entries pause at $200 daily, $500 weekly or $1,000 drawdown. No broker orders. {d.gaps>0?d.gaps+" exits affected by missing ticks.":""}</p>
+    <div className="overflow-auto"><table className="text-xs text-right w-full whitespace-nowrap tabular-nums">
+      <thead><tr className="text-muted-foreground">{["Strategy","Check every","Last decision","Next check (SAST)","Closed","Wins","Realised","Avg / close"].map(k=><th className="py-2 pr-4 first:text-left font-medium" key={k}>{k}</th>)}</tr></thead>
+      <tbody>{d.models.map(m=><tr key={m.symbol} className="border-t border-border/60">
+        {[m.symbol+" · "+(m.symbol==="R_75"?"Reversal":m.symbol==="BOOM300"?"Spike recovery":"Momentum"),m.plan.frame+" min",
+          d.now-d.ticks[m.symbol]>15?"feed delayed":d.latest[m.symbol]??"waiting",
+          d.checked[m.symbol]?localSim(d.checked[m.symbol]+m.plan.frame*60):"—",
+          m.forward.n,m.forward.wins,usdSim(m.forward.net),usdSim(m.forward.mean)].map((v,i)=><td key={i} className="pr-4 py-3 first:text-left">{v}</td>)}
+      </tr>)}</tbody></table></div>
+    {[...a.positions,...d.recent].length>0&&<div className="overflow-x-auto max-h-64"><table className="text-xs text-right w-full whitespace-nowrap tabular-nums"><thead><tr>
+      {["Symbol","SAST entry","Side","Entry","Mark / exit","Stop","Target","Cost","Status","P&L"].map(v=><th key={v} className="pr-4 py-2 first:text-left">{v}</th>)}</tr></thead><tbody>
+      {[...a.positions,...d.recent].map(p=><tr className="border-t border-border/60" key={p.symbol+p.t}>
+      {[p.symbol,localSim(p.t),p.side>0?"Up":"Down",p.entry,p.mark,p.stop.toFixed(4),p.target.toFixed(4),usdSim(p.fee),p.exit??"open",!p.exit&&d.now-p.last>15?"stale":usdSim(p.pnl)].map((x,i)=><td className="pr-4 py-2 first:text-left" key={i}>{x}</td>)}</tr>)}</tbody></table></div>}
+    <details><summary className="cursor-pointer text-sm font-medium text-primary">Historical results and frozen rules · Research only</summary>
+      <p className="my-3 text-xs text-amber-400">No strategy passed validation. The final historical period returned {usdSim(d.history.base.net)} across {d.history.base.n} trades, with {usdSim(d.history.base.markedDD)} maximum marked drawdown. Double-cost and delay replay returned {usdSim(d.history.stress.net)}.</p>
+      {d.models.map(({symbol,terms,plan:p,base,bad,walk,unique})=><div key={symbol} className="border-t border-border/60 py-2 text-xs leading-relaxed">
+        <b>{symbol}</b> · {unique} variants · {terms.leverage}× · {usdSim(terms.fee)} estimated cost · RSI {p.rsi} at {p.edge}/{100-p.edge} · {p.threshold} ATR trigger · {p.stop} ATR stop · {p.target} ATR target · {p.minutes} min maximum · {p.trail?"Trailing":"Fixed"} stop
+        <p>Validation {usdSim(walk.net)} · Final {usdSim(base.net)} over {base.n} trades · Profit factor {base.pf??"—"} · Stressed {usdSim(bad.net)}</p></div>)}
+      <p className="text-xs text-muted-foreground">Historical replay uses sampled commissions plus 1 bp of price friction. Individual totals precede portfolio limits. Forward entries use fresh public proposals and exits use recorded ticks. All results are simulated.</p>
+    </details>
+  </section>;
+}
+
 type PaperSummary = {
   performance: {open:number;closed:number;wins:number;missing:number;unpriced:number;realised:number|null;floating:number|null;net:number|null;expectancy:number|null;maxClosedDrawdown:number|null};
   studies: Array<{symbol:string;family:string;decision:string;holdout:{n:number;bp?:number;stressBp?:number;ddPct?:number;pf?:number};
@@ -503,8 +555,8 @@ function PaperReview() {
   ];
   return <section className="rounded-xl border border-border/60 bg-card p-4 space-y-4">
     <div className="flex flex-wrap items-baseline justify-between gap-2">
-      <h2 className="text-sm font-semibold">Forward paper results</h2>
-      <span className="text-xs text-muted-foreground">All services · Since 21 Dec 2026, 15:15 SAST</span>
+      <h2 className="text-sm font-semibold">Legacy paper results</h2>
+      <span className="text-xs text-muted-foreground">Separate legacy balance · Since 21 Dec 2026, 15:15 SAST</span>
     </div>
     <dl className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
       {metrics.map(([k,v])=><div key={k}><dt className="text-xs text-muted-foreground">{k}</dt><dd className="mt-1 text-base font-semibold tabular-nums">{v}</dd></div>)}
@@ -619,11 +671,12 @@ export default function Trades() {
             className="inline-flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs font-semibold text-amber-300 transition-colors hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-60"
           >
             {resetBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />}
-            {resetBusy ? "Resetting Paper..." : "Reset Paper Trading"}
+            {resetBusy ? "Resetting Paper..." : "Reset legacy trades and pause paper"}
           </button>
         )}
       </div>
 
+      <MultiplierPortfolio />
       <PaperReview />
       {resetMsg && <div className="rounded-lg border border-green-500/20 bg-green-500/10 px-4 py-3 text-xs text-green-400">{resetMsg}</div>}
       {resetErr && <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-xs text-red-400">{resetErr}</div>}

@@ -230,6 +230,36 @@ router.get("/trade/positions", async (_req, res): Promise<void> => {
   res.json(positions);
 });
 
+import {metrics,money,type Trade} from "../worker/paperEngine.js";
+import {version as paperVersion} from "../worker/paperOptimise.js";
+
+router.get("/trade/paper/portfolio",async (_req,res):Promise<void>=>{
+  const c=await backgroundPool.connect();
+  try{
+    await c.query("begin isolation level repeatable read read only");
+    const ledger=(await c.query("select state,updated from sim_ledgers where version=$1",[paperVersion])).rows[0];
+    if(!ledger){await c.query("commit");res.json({waiting:true});return;}
+    const states=await c.query(`select symbol,case when symbol='TOTAL' then result else result->'summary' end as detail
+      from sim_models where version=$1 order by symbol`,[paperVersion]);
+    const records=(await c.query("select result from sim_positions where version=$1 order by (result->>'last')::int,symbol",[paperVersion])).rows;
+    await c.query("commit");
+    const closed:Trade[]=records.map(row=>row.result);
+    const b=ledger.state.account;
+    const now=Math.floor(Date.now()/1000);
+    const stale=b.positions.some((p:Trade)=>now-p.last>15);
+    const models=states.rows.filter(m=>m.symbol!=="TOTAL").map(({symbol,detail})=>({
+      ...detail,forward:metrics(closed.filter(x=>x.symbol===symbol))
+    }));
+    res.json({version:paperVersion,updated:ledger.updated,now,...ledger.state,models,
+      history:states.rows.find(x=>x.symbol==="TOTAL")?.detail,
+      equity:stale?null:money(b.cash+b.positions.reduce((a:number,p:Trade)=>a+p.pnl,0)),
+      closed:metrics(closed),recent:closed.slice(-20).reverse()});
+  }catch{
+    await c.query("rollback").catch(()=>{});
+    res.status(503).json({error:"Portfolio data unavailable"});
+  }finally{c.release();}
+});
+
 router.get("/trade/paper/performance", async (_req,res):Promise<void>=>{
   const records=await backgroundPool.query(`
     select tr.status,tr.pnl,tr.side,tr.entry_price,tr.size,
