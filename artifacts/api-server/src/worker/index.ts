@@ -1,4 +1,4 @@
-import { catalogue } from "./paperQuotes.js";
+import { fitPortfolio } from "./paperFit.js";
 import { research } from "./paperStudy.js";
 import { ensureWorkerJobsTable } from "../core/worker/jobs.js";
 import { runWorkerLoop } from "../core/worker/runner.js";
@@ -7,7 +7,7 @@ async function main() {
   console.log("[worker] booting generic worker service...");
   await ensureWorkerJobsTable();
   console.log("[worker] worker_jobs schema ready");
-  void catalogue().catch(()=>console.warn("[Paper] catalogue unavailable"));
+  void fitPortfolio().catch(e=>console.warn("[Paper] fit failed",String(e).slice(0,140)));
   void research().catch(err=>console.warn("[Study] error",err instanceof Error ? err.message.slice(0,180) : "failed"));
   await runWorkerLoop();
 }

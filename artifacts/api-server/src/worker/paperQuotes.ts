@@ -43,12 +43,12 @@ export async function sample(symbol:Market,sides=[1,-1],fixed?:number){
       if(!item&&!fixed)throw Error("unsupported contract");
       const range:number[]=(item?.multiplier_range??[]).map(Number).filter((x:number)=>x>0).sort((a:number,b:number)=>a-b);
       const leverage=fixed??range[0]??10;
-      if(!fixed)console.log("[Paper] catalogue",symbol,side,JSON.stringify({range,keys:Object.keys(item)}));
       const p=(await get(side,leverage)).proposal;
       const detail=p.contract_details??{};
       const q={symbol,side,leverage,ask:Number(p.ask_price),spot:Number(p.spot),ts:Number(p.spot_time),
-        commission:Number(p.commission??detail.commission??NaN),stop:Number(detail.stop_out??p.stop_out??NaN)};
-      if(!fixed)console.log("[Paper] proposal",JSON.stringify({...q,keys:Object.keys(p),details:Object.keys(detail)}));
+        commission:Number(p.commission??detail.commission??NaN),expiry:Number(p.date_expiry??0)};
+      if(Number(p.multiplier)!==leverage||!Number.isFinite(q.commission)||q.commission<0||q.commission>=stake)throw Error("invalid multiplier terms");
+      if(!fixed)console.log("[Paper] proposal",JSON.stringify(q));
       if(!(q.ask===stake&&q.spot>0&&Math.abs(Date.now()/1000-q.ts)<15))throw Error("invalid quote");
       await pool.query(`insert into sim_quotes(symbol,side,ts,payload) values($1,$2,$3,$4) on conflict do nothing`,[symbol,side,q.ts,q]);
       out.push(q);
