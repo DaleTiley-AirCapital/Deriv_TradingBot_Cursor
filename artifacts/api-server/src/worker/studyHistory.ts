@@ -21,12 +21,12 @@ export async function repairStudyHistory() {
       const {lo,hi}=rows[0];
       if(lo && hi && lo>=1777000000 && hi<=1797858960 && hi>lo) jobs.push({lo,hi,symbol,wire,n:0});
     }
-    await Promise.all(jobs.map(async(job,index)=>{
-      await delay(index*250);
-      for(let page=0;page<200 && job.hi>job.lo;page++){
+    for (let page=0;page<200 && jobs.some(j=>j.hi>j.lo);page++){
+      for(const job of jobs){
         const {symbol,wire,lo,hi}=job;
         if(hi<=lo) continue;
-        for(let retry=0;retry<4;retry++){
+        for(let retry=0;retry<6;retry++){
+          const began=Date.now();
           try{
             const response=await client.marketRequest({ticks_history:wire,style:"candles",granularity:60,count:2000,end:String(hi-1)});
             if(response.error) throw Error("market history "+String((response.error as {code?:string}).code));
@@ -43,13 +43,16 @@ export async function repairStudyHistory() {
             break;
           }catch(err){
             console.warn("[Study] history retry",symbol,retry,err instanceof Error?err.message.slice(0,80):"unavailable");
-            if(retry===3){console.warn("[Study] incomplete history",symbol,hi);return;}
-            await delay(2000*2**retry);
+            if(retry===5)throw Error("history repair incomplete for "+symbol);
+            await delay(err instanceof Error && err.message.includes("RateLimit") ? 65000 : 3000*2**retry);
+          }finally{
+            await delay(Math.max(0,1200-(Date.now()-began)));
           }
         }
-        await delay(300);
+
       }
-    }));
+    }
+    if(jobs.some(j=>j.hi>j.lo)) throw Error("history repair still incomplete");
     console.log("[Study] history finished",JSON.stringify(jobs));
   } finally {
     await connection.query("select pg_advisory_unlock(893128172)").catch(()=>{});

@@ -2,6 +2,7 @@ import { allowed } from "../core/optionAccounting.js";
 import { Router, type IRouter } from "express";
 import { and, desc, eq } from "drizzle-orm";
 import {
+  backgroundPool,
   allocatorDecisionsTable,
   db,
   platformStateTable,
@@ -10,6 +11,8 @@ import {
   tradesTable,
 } from "@workspace/db";
 import { listAllocatorExecutionFeed } from "../core/serviceExecutionRecords.js";
+
+import { feedStart, paperPerformance } from "../core/paperPerformance.js";
 
 const router: IRouter = Router();
 
@@ -225,6 +228,27 @@ router.get("/trade/positions", async (_req, res): Promise<void> => {
   });
 
   res.json(positions);
+});
+
+router.get("/trade/paper/performance", async (_req,res):Promise<void>=>{
+  const records=await backgroundPool.query(`
+    select tr.status,tr.pnl,tr.side,tr.entry_price,tr.size,
+      case when tr.status='open' then (select quote from ticks where symbol=tr.symbol
+        and epoch_ts>=extract(epoch from now())-15 order by epoch_ts desc limit 1) end as mark
+    from trades tr where mode='paper' and entry_ts>=to_timestamp($1)
+    order by exit_ts asc nulls last,id`,[feedStart]);
+  const ready=(await backgroundPool.query("select to_regclass('paper_studies') is not null and to_regclass('paper_observations') is not null as ok")).rows[0].ok;
+  const studies=ready?(await backgroundPool.query(`
+    select s.symbol,f.family,s.result->f.family->'held' as holdout,
+      s.result->f.family->>'decision' as decision,
+      count(o.t) filter(where o.status='resolved')::int as resolved,
+      count(o.t) filter(where o.status='pending')::int as pending,
+      count(o.t) filter(where o.status='missing')::int as missing,
+      avg(o.return_bp) as forward_bp, max(o.t) as latest
+    from paper_studies s cross join (values ('native'),('swing')) f(family)
+    left join paper_observations o on o.version=s.version and o.symbol=s.symbol and o.family=f.family
+    where s.version='m1-30d-v1' group by s.symbol,s.result,f.family order by s.symbol,f.family`)).rows:[];
+  res.json({since:feedStart,performance:paperPerformance(records.rows),studies});
 });
 
 router.get("/trade/history", async (req, res): Promise<void> => {

@@ -3,7 +3,7 @@
  * Computes technical indicators and regime features from candle/tick data
  */
 import { db, backgroundDb, candlesTable, spikeEventsTable } from "@workspace/db";
-import { desc, eq, and, gte, lte } from "drizzle-orm";
+import { desc, eq, and, gte, lte, sql } from "drizzle-orm";
 
 export interface SpikeMagnitudeStats {
   median: number;
@@ -595,7 +595,7 @@ export async function computeFeatures(symbol: string, lookback?: number): Promis
 
   // Use backgroundDb so large candle reads don't starve the trading-critical main pool
   const candles = await backgroundDb.select().from(candlesTable)
-    .where(and(eq(candlesTable.symbol, symbol), eq(candlesTable.timeframe, "1m")))
+    .where(and(eq(candlesTable.symbol, symbol), eq(candlesTable.timeframe, "1m"), eq(candlesTable.isInterpolated,false), lte(candlesTable.closeTs,Math.floor(Date.now()/1000))))
     .orderBy(desc(candlesTable.openTs))
     .limit(effectiveLookback);
 
@@ -742,19 +742,21 @@ export async function computeFeatures(symbol: string, lookback?: number): Promis
     return 0;
   })();
 
-  const { distFromRange30dHighPct, distFromRange30dLowPct } = (() => {
-    const target30dTs = last.openTs - 30 * 86400;
-    const range30dCandles = candles.filter(c => c.openTs >= target30dTs);
-    if (range30dCandles.length < 10) {
-      return { distFromRange30dHighPct: 0, distFromRange30dLowPct: 0 };
-    }
-    const high30d = Math.max(...range30dCandles.map(c => c.high));
-    const low30d = Math.min(...range30dCandles.map(c => c.low));
-    return {
-      distFromRange30dHighPct: high30d > 0 ? (price - high30d) / high30d : 0,
-      distFromRange30dLowPct: low30d > 0 ? (price - low30d) / low30d : 0,
-    };
-  })();
+  // The 55 higher-timeframe bars used for EMA and ATR may span only 9 days.
+  // Query the full trailing month independently without changing indicator periods.
+  const [month] = await backgroundDb.select({
+    hi: sql<number>`max(${candlesTable.high})`,
+    lo: sql<number>`min(${candlesTable.low})`,
+    n: sql<number>`count(*)::int`,
+  }).from(candlesTable).where(and(
+    eq(candlesTable.symbol,symbol), eq(candlesTable.timeframe,"1m"),
+    eq(candlesTable.isInterpolated,false),
+    gte(candlesTable.openTs,last.closeTs-30*86400),lte(candlesTable.openTs,last.openTs),
+    sql`${candlesTable.closeTs} = ${candlesTable.openTs} + 60`,
+  ));
+  if(!month || month.n<43200*.995 || !(month.lo>0 && month.hi>=month.lo))return null;
+  const distFromRange30dHighPct = (price-month.hi)/month.hi;
+  const distFromRange30dLowPct = (price-month.lo)/month.lo;
 
   const regimeLabel = detectRegime(htfCloses, atr(htfHighs, htfLows, htfCloses, 14), ema20Arr);
 

@@ -21,7 +21,7 @@ async function bars(symbol:string,a:number,b:number):Promise<CandleRow[]>{
 // the CRASH300 native pair is a benchmark, not the promoted service adapter.
 function signals(symbol:string,t:number,history:CandleRow[]) {
   const last=history.at(-1);
-  if(!last || last.closeTs!==t || history.length!==windowSize || history[0].openTs!==t-30*day)return null;
+  if(!last || last.closeTs!==t || history.length<windowSize*.995 || history[0].openTs<t-30*day || history.at(-1441)?.closeTs!==t-day)return null;
   const f=computeFeaturesFromSlice(symbol,history);
   if(!f)return null;
   const regime=classifyRegime(f);
@@ -31,7 +31,7 @@ function signals(symbol:string,t:number,history:CandleRow[]) {
   });
   const win=runSymbolCoordinator(symbol,outputs)?.winner;
   const native=win && Number.isFinite(win.confidence)?{score:win.confidence,direction:win.direction==="buy"?1:-1}:null;
-  const swing=impulse(Array.from({length:25},(_,i)=>history[windowSize-1-(24-i)*60].close));
+  const swing=impulse(Array.from({length:25},(_,i)=>history[history.length-1-(24-i)*60].close));
   const move=Number((win?.metadata?.componentScores as Record<string,number>|undefined)?.expectedMoveSufficiency);
   return {native,swing,engine:win?.engineName,move:Number.isFinite(move)?move:null};
 }
@@ -46,11 +46,12 @@ async function historical(symbol:string) {
     const until=end;
     rolling=rolling.concat(await bars(symbol,next,until));
     next=until;
-    let i=0;
+    let i=0, left=0;
     for(let t=from;t<end;t+=fourHours){
       while(i<rolling.length&&rolling[i].openTs<t)i++;
-      if(i<windowSize || rolling[i]?.openTs!==t || rolling[i+62]?.openTs!==t+62*60){skipped++;continue;}
-      const s=signals(symbol,t,rolling.slice(i-windowSize,i));
+      while(left<i && rolling[left].openTs<t-30*day)left++;
+      if(i-left<windowSize*.995 || rolling[i]?.openTs!==t || rolling[i+62]?.openTs!==t+62*60){skipped++;continue;}
+      const s=signals(symbol,t,rolling.slice(left,i));
       if(!s){skipped++;continue;}
       if(s.engine==="r75_breakout_engine"){
         breakouts++;
@@ -126,6 +127,7 @@ export async function runCalibration(){
   const summary=[];
   for(const symbol of universe){
     const prior=(await pool.query("select result from paper_studies where version=$1 and symbol=$2",[version,symbol])).rows[0];
+    if(prior)log("frozen",{symbol,coverage:prior.result.coverage});
     if(!prior){
       try{await historical(symbol);}catch(err){log("failure",{symbol,error:err instanceof Error?err.message.slice(0,170):"unknown"});continue;}
     }

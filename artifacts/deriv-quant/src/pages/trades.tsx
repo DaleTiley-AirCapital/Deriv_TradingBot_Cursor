@@ -482,6 +482,55 @@ function AttributionSection({ closed }: { closed: ClosedTrade[] }) {
 
 type Tab = "open" | "closed" | "attribution";
 
+type PaperSummary = {
+  performance: {open:number;closed:number;wins:number;missing:number;unpriced:number;realised:number|null;floating:number|null;net:number|null;expectancy:number|null;maxClosedDrawdown:number|null};
+  studies: Array<{symbol:string;family:string;decision:string;holdout:{n:number;bp?:number;stressBp?:number;ddPct?:number;pf?:number};
+    resolved:number;pending:number;missing:number;latest:number|null;forward_bp:number|null}>;
+};
+
+function PaperReview() {
+  const {data,isError}=useQuery<PaperSummary>({
+    queryKey:["api/trade/paper/performance"],queryFn:()=>apiFetch<PaperSummary>("api/trade/paper/performance"),
+    refetchInterval:30000,
+  });
+  if(!data)return <p className="text-xs text-muted-foreground">{isError?"Paper results unavailable":"Checking paper results…"}</p>;
+  const p=data.performance;
+  const usd=(n:number|null)=>n==null?"—":n.toLocaleString("en-US",{style:"currency",currency:"USD",minimumFractionDigits:2,maximumFractionDigits:4});
+  const bp=(n:number|null|undefined)=>n==null?"—":n.toFixed(2);
+  const metrics=[
+    ["Closed / open",p.closed+" / "+p.open],["Realised",usd(p.realised)],["Unrealised",usd(p.floating)],
+    ["Total P&L",usd(p.net)],["Avg. per close",usd(p.expectancy)],["Max. closed drawdown",usd(p.maxClosedDrawdown)],
+  ];
+  return <section className="rounded-xl border border-border/60 bg-card p-4 space-y-4">
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <h2 className="text-sm font-semibold">Forward paper results</h2>
+      <span className="text-xs text-muted-foreground">All services · Since 21 Dec 2026, 15:15 SAST</span>
+    </div>
+    <dl className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+      {metrics.map(([k,v])=><div key={k}><dt className="text-xs text-muted-foreground">{k}</dt><dd className="mt-1 text-base font-semibold tabular-nums">{v}</dd></div>)}
+    </dl>
+    {!!(p.missing+p.unpriced) && <p className="text-xs text-amber-400">Prices or results missing on {p.missing+p.unpriced} positions. Affected metrics are withheld.</p>}
+    <details className="border-t border-border/60 pt-3">
+      <summary className="cursor-pointer text-xs font-medium text-primary">Independent research · Historical tests and forward observations</summary>
+      <p className="my-3 text-xs text-muted-foreground">These simulations never submit orders. Each holds for one hour with a 0.02% assumed round-trip cost. Stress doubles cost and entry delay. Returns are per observation in basis points (100 bp = 1%).</p>
+      <div className="overflow-x-auto"><table className="w-full whitespace-nowrap text-right text-xs tabular-nums">
+        <thead><tr className="text-muted-foreground">{["Symbol","Model","Test count","Avg. bp","Stress bp","Drawdown","Assessment","Resolved / pending","Forward bp"].map(k=><th className="py-2 pr-4 font-medium first:text-left" key={k}>{k}</th>)}</tr></thead>
+        <tbody>{data.studies.map(r=><tr key={r.symbol+r.family} className="border-t border-border/40">
+          <td className="pr-4 py-2 text-left font-medium">{r.symbol}</td>
+          <td className="pr-4">{r.family==="swing"?"Impulse":"Native"}</td>
+          <td className="pr-4">{r.holdout.n}</td>
+          <td className="pr-4">{bp(r.holdout.bp)}</td><td className="pr-4">{bp(r.holdout.stressBp)}</td>
+          <td className="pr-4">{r.holdout.ddPct==null?"—":r.holdout.ddPct.toFixed(2)+"%"}</td>
+          <td className="pr-4">{r.decision==="reject"?"Rejected":r.decision==="review_only"?"Review":"Insufficient evidence"}</td>
+          <td className="pr-4">{r.resolved} / {r.pending}{r.missing?" · "+r.missing+" missing":""}</td>
+          <td className="pr-4">{bp(r.forward_bp)}</td>
+        </tr>)}</tbody>
+      </table></div>
+      {!data.studies.length && <p className="text-xs py-2 text-muted-foreground">Waiting for complete research samples.</p>}
+    </details>
+  </section>;
+}
+
 export default function Trades() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>("open");
@@ -498,7 +547,7 @@ export default function Trades() {
     staleTime: 5_000,
   });
 
-  const { data: closedTrades = [], isLoading: closedLoading } = useQuery<ClosedTrade[]>({
+  const { data: history = [], isLoading: closedLoading } = useQuery<ClosedTrade[]>({
     queryKey: ["api/trade/history", modeFilter],
     queryFn: () => {
       const params = new URLSearchParams({ limit: "100" });
@@ -516,6 +565,7 @@ export default function Trades() {
     staleTime: 5_000,
   });
 
+  const closedTrades = history.filter(trade => trade.status === "closed");
   const winners = closedTrades.filter((trade) => (trade.pnl ?? 0) > 0);
   const losers = closedTrades.filter((trade) => (trade.pnl ?? 0) < 0);
   const totalPnl = closedTrades.reduce((sum, trade) => sum + (trade.pnl ?? 0), 0);
@@ -574,9 +624,11 @@ export default function Trades() {
         )}
       </div>
 
+      <PaperReview />
       {resetMsg && <div className="rounded-lg border border-green-500/20 bg-green-500/10 px-4 py-3 text-xs text-green-400">{resetMsg}</div>}
       {resetErr && <div className="rounded-lg border border-red-500/20 bg-red-500/10 px-4 py-3 text-xs text-red-400">{resetErr}</div>}
 
+      <h2 className="text-sm font-medium">Account overview · Open positions and recent trade history including imported records</h2>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
         <div className="rounded-xl border border-border/50 bg-card p-4"><p className="mb-1.5 flex items-center gap-1 text-[11px] uppercase tracking-wider text-muted-foreground"><Clock className="h-3 w-3" /> Open</p><p className="text-2xl font-bold tabular-nums text-amber-400">{openPositions.length}</p></div>
         <div className="rounded-xl border border-border/50 bg-card p-4"><p className="mb-1.5 text-[11px] uppercase tracking-wider text-muted-foreground">Float P&amp;L</p><p className={cn("text-2xl font-bold tabular-nums", floatingPnl >= 0 ? "text-green-400" : "text-red-400")}>{floatingPnl >= 0 ? "+" : ""}${floatingPnl.toFixed(2)}</p></div>
