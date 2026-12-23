@@ -96,7 +96,7 @@ async function forward(){
   for(const {symbol,result} of models){
     if(!state.streaming_symbols?.split(",").includes(symbol))continue;
     const s=signals(symbol,t,await bars(symbol,t-30*day,t));
-    if(!s)continue;
+    if(!s){log("skipped",{symbol,t,reason:"incomplete candle window"});continue;}
     for(const key of ["native","swing"] as const){
       const fit:Fit|null=result[key].model;
       const x=s[key];
@@ -132,6 +132,10 @@ export async function runCalibration(){
       try{await historical(symbol);}catch(err){log("failure",{symbol,error:err instanceof Error?err.message.slice(0,170):"unknown"});continue;}
     }
     summary.push(symbol);
+    const last=Math.floor(Date.now()/60000)*60-60;
+    const recent=await bars(symbol,last-30*day,last);
+    log("preflight",{symbol,last,n:recent.length,continuousDay:recent.at(-1441)?.closeTs===last-day,
+      ready:!!signals(symbol,last,recent)});
   }
   await check();
   log("monitoring",{symbols:summary,version,intervalHours:4,orders:false});

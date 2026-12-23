@@ -93,5 +93,6 @@ export async function research() {
   await repairStudyHistory();
   await inventory();
   await runCalibration();
+  await inventory();
   report("complete",true);
 }
